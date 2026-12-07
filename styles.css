@@ -529,7 +529,9 @@ td.num, th.num { text-align: right; white-space: nowrap; font-variant-numeric: t
 .neg-tip { margin: 0 0 10px; font-size: 14px; color: var(--text-2); line-height: 1.45; }
 .neg-tip strong { color: var(--text); }
 .neg-block .set-row input { background: var(--surface); }
-.ex-actions .btn-neg { color: var(--accent); }
+.neg-actions { display: flex; gap: 8px; margin-top: 10px; }
+.neg-actions .btn { flex: 1 1 0; min-height: 44px; font-size: 15px; padding: 0 12px; background: var(--surface-2); color: var(--text); border: 1px dashed var(--border); }
+.neg-actions .btn-neg { color: var(--accent); border-color: var(--accent); }
 .h-neg { display: block; color: var(--text-2); font-size: 14px; font-style: italic; }
 .swap-changes { font-size: 13px; color: var(--accent); font-weight: 600; }
 .swap-warn { font-size: 13px; color: var(--text); font-weight: 600; }

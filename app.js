@@ -2,7 +2,7 @@
  * Übungskatalog: catalog.js (KATALOG) · Plan-Generator: generator.js (Generator) */
 'use strict';
 
-const APP_VERSION = '2.1.0';
+const APP_VERSION = '2.1.1';
 const SCHEMA_VERSION = 2;
 const DAYS = Generator.DAYS;
 const DEFAULT_SETTINGS = { theme: 'system', autoTimer: true, sound: true };
@@ -466,11 +466,13 @@ function cardHTML(entry) {
       <div class="set-head" aria-hidden="true"><span>#</span><span>${esc(unit)}</span><span>${repLabel}</span><span></span></div>
       ${mainRows.join('')}
     </div>
-    ${neg}
     <div class="ex-actions">
       ${sameBtn}
       <button type="button" class="btn" data-act="add" aria-label="Satz hinzufügen bei ${esc(ex.name)}">+ Satz</button>
       <button type="button" class="btn" data-act="remove" aria-label="Letzten Satz entfernen bei ${esc(ex.name)}" ${nMain <= 1 ? 'disabled' : ''}>− Satz</button>
+    </div>
+    ${neg}
+    <div class="neg-actions">
       <button type="button" class="btn btn-neg" data-act="add-neg" aria-label="Negativsatz hinzufügen bei ${esc(ex.name)}">+ Negativsatz</button>
       ${nNeg ? `<button type="button" class="btn" data-act="remove-neg" aria-label="Letzten Negativsatz entfernen bei ${esc(ex.name)}">− Negativsatz</button>` : ''}
     </div>
