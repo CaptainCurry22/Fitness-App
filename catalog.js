@@ -27,12 +27,51 @@
  * Optional
  *   messung       'sek' = Zeit statt Wiederholungen (Plank)
  *   arbeitSek     Arbeitszeit pro Satz für die Dauerschätzung (Standard 45 Sek.)
- *   negativSaetze, negativGewicht   zusätzliche Negativsätze (Bankdrücken)
+ *   negativSaetze, negativGewicht   Negativsätze, die standardmäßig angezeigt werden (Bankdrücken)
+ *   negativTipp, negativFaktor      eigener Tipp / Gewichtsfaktor für Negativsätze
+ *                                   (sonst gilt der passende Tipp aus NEGATIV_TIPPS)
  *   maschine      true = Steigerung über die nächste Stufe an der Maschine
  */
 
 const STANDARD_PAUSE = 120;
 const HINWEIS_RUECKEN = 'Negativ langsam (ca. 3 Sek.)';
+
+/*
+ * Tipps für Negativsätze (nur die Absenkphase betonen). Welcher Tipp gilt,
+ * ergibt sich aus der Übung (siehe negativArt in app.js); eine Übung kann mit
+ * negativTipp / negativFaktor einen eigenen Tipp bekommen.
+ * faktor: Anteil des letzten Arbeitsgewichts als Gewichtsvorschlag (null = kein Vorschlag)
+ */
+const NEGATIV_TIPPS = {
+  frei_grund: {
+    text: 'Nur die Absenkphase betonen: 4–5 Sek. kontrolliert ablassen, normal hochdrücken bzw. -ziehen. Mit leichtem Gewicht starten. Schwerer als dein Arbeitsgewicht nur mit Trainingspartner oder Sicherung.',
+    faktor: 0.55,
+  },
+  kniebeugen: {
+    text: 'Nur im Rack mit Sicherheitsablagen auf passender Höhe. 4–5 Sek. kontrolliert runter, Spannung halten, normal hoch. Leichtes Gewicht verwenden.',
+    faktor: 0.5,
+  },
+  maschine: {
+    text: 'Mit beiden Armen bzw. Beinen hochdrücken/-ziehen, mit einem Arm/Bein in 4–5 Sek. zurückführen (2 hoch, 1 runter). Alternative: normales Gewicht, nur sehr langsam zurück.',
+    faktor: 0.55,
+  },
+  frei_iso: {
+    text: 'Mit etwas Schwung oder Hilfe der anderen Hand in die Endposition, dann in 4–5 Sek. sauber ablassen. Schultern und Ellenbogen ruhig halten.',
+    faktor: 0.75,
+  },
+  koerpergewicht: {
+    text: 'Mit Sprung oder Bank in die Endposition, dann 4–6 Sek. langsam ablassen. Zuerst ohne Zusatzgewicht; erst wenn 5 saubere Wiederholungen klappen, wenig Zusatzgewicht nehmen.',
+    faktor: null,
+  },
+  core: {
+    text: 'Konzentriere dich auf das Zurückgehen: Beine bzw. Oberkörper in 4–5 Sek. langsam zurückführen, nicht fallen lassen.',
+    faktor: 0.8,
+  },
+  halten: {
+    text: 'Plank hat keine Absenkphase. Alternative: Body Saw – Körper in 4 Sek. langsam nach vorn schieben und wieder zurück. Haltezeit in Sekunden eintragen.',
+    faktor: null,
+  },
+};
 
 const KATALOG = [
   // ---------- Rücken ----------
@@ -49,7 +88,8 @@ const KATALOG = [
   { id: 'high_row', name: 'High Row', gruppe: 'Rücken', slot: 'vertikal', saetze: 4, wdhMin: 8, wdhMax: 10, startgewicht: 35, einheit: 'pro Seite', pauseSek: 120, typ: 'grund', hinweis: '' },
 
   // ---------- Brust ----------
-  { id: 'bankdruecken', name: 'Bankdrücken', gruppe: 'Brust', slot: 'brust', saetze: 3, wdhMin: 8, wdhMax: 8, startgewicht: 70, einheit: 'gesamt', pauseSek: 150, typ: 'grund', hinweis: 'Pause 2:30 min. Danach 2 Negativsätze mit 15 kg, sehr langsam.', negativSaetze: 2, negativGewicht: 15 },
+  { id: 'bankdruecken', name: 'Bankdrücken', gruppe: 'Brust', slot: 'brust', saetze: 3, wdhMin: 8, wdhMax: 8, startgewicht: 70, einheit: 'gesamt', pauseSek: 150, typ: 'grund', hinweis: 'Pause 2:30 min. Danach 2 Negativsätze mit 15 kg, sehr langsam.', negativSaetze: 2, negativGewicht: 15,
+    negativTipp: 'Mit 15 kg sehr langsam ablassen (5–6 Sek. bis zur Brust), Schulterblätter zusammen, Spannung halten, normal hochdrücken.' },
   { id: 'brustpresse_maschine', name: 'Brustpresse Maschine', gruppe: 'Brust', slot: 'brust', saetze: 3, wdhMin: 8, wdhMax: 12, startgewicht: 50, einheit: 'gesamt', pauseSek: 120, typ: 'grund', hinweis: 'bis 55 kg', maschine: true },
   { id: 'brustpresse_frei_schraeg', name: 'Brustpresse frei, schräger Sitz', gruppe: 'Brust', slot: 'brust', saetze: 3, wdhMin: 8, wdhMax: 12, startgewicht: 35, einheit: 'pro Seite', pauseSek: 120, typ: 'grund', hinweis: '' },
   { id: 'brustpresse_frei_gerade', name: 'Brustpresse frei, gerader Sitz', gruppe: 'Brust', slot: 'brust', saetze: 3, wdhMin: 8, wdhMax: 12, startgewicht: 25, einheit: 'pro Seite', pauseSek: 120, typ: 'grund', hinweis: '' },
@@ -91,4 +131,4 @@ const KATALOG = [
   { id: 'plank', name: 'Plank', gruppe: 'Core', slot: 'finisher', saetze: 3, wdhMin: 45, wdhMax: 60, startgewicht: null, einheit: 'Körpergewicht', pauseSek: 60, typ: 'isolation', hinweis: '', messung: 'sek' },
 ];
 
-if (typeof module !== 'undefined') module.exports = { KATALOG, STANDARD_PAUSE, HINWEIS_RUECKEN };
+if (typeof module !== 'undefined') module.exports = { KATALOG, STANDARD_PAUSE, HINWEIS_RUECKEN, NEGATIV_TIPPS };

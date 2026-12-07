@@ -1,7 +1,7 @@
 /* Service Worker: cacht alle Dateien, damit die App komplett offline läuft.
  * Nach JEDER Änderung an einer Datei (z. B. catalog.js) CACHE_VERSION erhöhen,
  * damit das iPhone die neue Version lädt. */
-const CACHE_VERSION = 2;
+const CACHE_VERSION = 3;
 const CACHE = `trainings-tracker-v${CACHE_VERSION}`;
 const FILES = [
   './',

@@ -2,7 +2,7 @@
  * Übungskatalog: catalog.js (KATALOG) · Plan-Generator: generator.js (Generator) */
 'use strict';
 
-const APP_VERSION = '2.0.0';
+const APP_VERSION = '2.1.0';
 const SCHEMA_VERSION = 2;
 const DAYS = Generator.DAYS;
 const DEFAULT_SETTINGS = { theme: 'system', autoTimer: true, sound: true };
@@ -203,7 +203,15 @@ async function loadDraft(day) {
   return draft;
 }
 let saveTimer = null;
-function saveDraftSoon() { clearTimeout(saveTimer); saveTimer = setTimeout(saveDraftNow, 150); }
+/** Sofort speichern; laufen mehrere Eingaben gleichzeitig, wird der letzte Stand nachgeschrieben */
+let saving = null, savePending = false;
+function saveDraftSoon() {
+  if (saving) { savePending = true; return; }
+  saving = saveDraftNow().finally(() => {
+    saving = null;
+    if (savePending) { savePending = false; saveDraftSoon(); }
+  });
+}
 function saveDraftNow() {
   clearTimeout(saveTimer);
   if (!state.draft) return Promise.resolve();
@@ -340,21 +348,88 @@ function renderPlanCard() {
 const ICON_CHECK = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>';
 const ICON_UP = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5M5 12l7-7 7 7"/></svg>';
 
-/** Platzhalter für einen Satz: letzter Wert, sonst Startgewicht */
+/* ---------- Negativsätze (werden getrennt von den Arbeitssätzen geführt) ---------- */
+/** Letzte Einheit mit Negativsätzen für diese Übung */
+function previousNeg(id) {
+  const editing = state.editId ? state.sessions.find((s) => s.id === state.editId) : null;
+  for (const s of state.sessions) {
+    if (s.id === state.editId) continue;
+    if (editing && (s.date > editing.date || (s.date === editing.date && (s.createdAt || 0) > (editing.createdAt || 0)))) continue;
+    const ex = s.exercises.find((e) => e.id === id);
+    const neg = ex ? ex.sets.filter((x) => x.neg) : [];
+    if (neg.length) return { date: s.date, sets: neg, einheit: ex.einheit };
+  }
+  return null;
+}
+/** Welche Art von Negativsatz passt zur Übung (Schlüssel in NEGATIV_TIPPS) */
+function negativArt(ex) {
+  if (isSec(ex)) return 'halten';
+  if (Generator.hasGroup(ex, 'Core')) return 'core';
+  if (isBW(ex)) return 'koerpergewicht';
+  if (ex.id === 'kniebeugen') return 'kniebeugen';
+  if (ex.maschine) return 'maschine';
+  return ex.typ === 'grund' ? 'frei_grund' : 'frei_iso';
+}
+function roundKg(kg, ex) {
+  const step = ex.einheit === 'pro Seite' ? 1.25 : ex.maschine || ex.typ === 'grund' ? 2.5 : 0.5;
+  return Math.max(step, Math.round(kg / step) * step);
+}
+/** Tipp und Gewichtsvorschlag für Negativsätze */
+function negInfo(id) {
+  const ex = exInfo(id);
+  const base = NEGATIV_TIPPS[negativArt(ex)] || NEGATIV_TIPPS.frei_iso;
+  const text = ex.negativTipp || base.text;
+  const faktor = ex.negativFaktor ?? base.faktor;
+  let kg = null, why = '';
+  if (ex.negativGewicht != null) { kg = ex.negativGewicht; why = 'laut Plan'; }
+  else if (faktor) {
+    const prev = previous(id);
+    const main = prev ? prev.sets.filter((s) => !s.neg && s.kg > 0) : [];
+    const arbeit = main.length ? Math.max(...main.map((s) => s.kg)) : ex.startgewicht;
+    if (arbeit) { kg = roundKg(arbeit * faktor, ex); why = `ca. ${Math.round(faktor * 100)} % von ${fmtNum(arbeit)} kg`; }
+  }
+  let vorschlag;
+  if (kg != null) vorschlag = `Gewichtsvorschlag: ${kgText(kg, ex.einheit)} (${why})`;
+  else if (isBW(ex)) vorschlag = 'Gewichtsvorschlag: ohne Zusatzgewicht';
+  else vorschlag = 'Gewichtsvorschlag: leichter als dein Arbeitsgewicht';
+  return { text, kg, vorschlag };
+}
+function negLabel(id) {
+  const ex = exInfo(id);
+  const prev = previousNeg(id);
+  return prev ? `Zuletzt negativ am ${dateShort(prev.date)}: ${formatSets(prev.sets.map((s) => ({ ...s, neg: false })), ex, prev.einheit || ex.einheit)}` : 'Noch keine Negativsätze eingetragen';
+}
+
+/** Platzhalter für einen Satz: letzter Wert (Arbeits- bzw. Negativsatz), sonst Start-/Vorschlagsgewicht */
 function placeholderFor(entry, prev, set, i) {
   const ex = entry.ex;
   const sets = state.draft.ex[entry.id];
   let p = null;
-  if (prev) {
-    const same = prev.sets.filter((s) => !!s.neg === !!set.neg);
-    const idx = set.neg ? sets.filter((s, k) => s.neg && k < i).length : i;
-    p = same[idx] || same[same.length - 1] || null;
+  if (set.neg) {
+    const pn = previousNeg(entry.id);
+    const idx = sets.filter((s, k) => s.neg && k < i).length;
+    if (pn) p = pn.sets[idx] || pn.sets[pn.sets.length - 1];
+  } else if (prev) {
+    const same = prev.sets.filter((s) => !s.neg);
+    p = same[i] || same[same.length - 1] || null;
   }
   let kg = '';
   if (p && p.kg > 0) kg = toInput(p.kg);
-  else if (!p && set.neg && ex.negativGewicht) kg = toInput(ex.negativGewicht);
-  else if (!p && !set.neg && ex.startgewicht != null) kg = toInput(ex.startgewicht);
+  else if (!p && set.neg) { const n = negInfo(entry.id); if (n.kg != null) kg = toInput(n.kg); }
+  else if (!p && ex.startgewicht != null) kg = toInput(ex.startgewicht);
   return { kg, reps: p ? String(p.reps) : '' };
+}
+
+function setRowHTML(entry, s, i, label, what, unit) {
+  const ex = entry.ex;
+  const sec = isSec(ex);
+  const ph = placeholderFor(entry, previous(entry.id), s, i);
+  return `<div class="set-row${s.done ? ' done' : ''}${s.neg ? ' neg' : ''}" data-i="${i}">
+      <span class="set-num" aria-hidden="true">${label}</span>
+      <input type="text" inputmode="decimal" enterkeyhint="next" autocomplete="off" data-field="kg" value="${esc(s.kg)}" placeholder="${esc(ph.kg || (isBW(ex) ? '–' : unit))}" aria-label="${esc(ex.name)}, ${what}, Gewicht in ${esc(unit)}${isBW(ex) ? ' (optional)' : ''}">
+      <input type="text" inputmode="numeric" pattern="[0-9]*" enterkeyhint="done" autocomplete="off" data-field="reps" value="${esc(s.reps)}" placeholder="${esc(ph.reps || (sec ? 'Sek.' : 'Wdh.'))}" aria-label="${esc(ex.name)}, ${what}, ${sec ? 'Sekunden' : 'Wiederholungen'}">
+      <button type="button" class="check" aria-pressed="${s.done}" aria-label="${what} abhaken">${ICON_CHECK}</button>
+    </div>`;
 }
 
 function cardHTML(entry) {
@@ -362,38 +437,42 @@ function cardHTML(entry) {
   const sets = state.draft.ex[id];
   const prev = previous(id);
   const hint = progressionHint(entry, prev);
-  const sec = isSec(ex);
-  const repLabel = sec ? 'Sek.' : 'Wdh.';
+  const repLabel = isSec(ex) ? 'Sek.' : 'Wdh.';
   const unit = kgUnit(prev?.einheit || ex.einheit);
   const notes = [ex.hinweis, Generator.hasGroup(ex, 'Rücken') ? HINWEIS_RUECKEN : ''].filter(Boolean);
   let nMain = 0, nNeg = 0;
-  const rows = sets.map((s, i) => {
-    const ph = placeholderFor(entry, prev, s, i);
-    const label = s.neg ? `N${++nNeg}` : String(++nMain);
-    const what = s.neg ? `Negativsatz ${nNeg}` : `Satz ${nMain}`;
-    return `<div class="set-row${s.done ? ' done' : ''}${s.neg ? ' neg' : ''}" data-i="${i}">
-      <span class="set-num" aria-hidden="true">${label}</span>
-      <input type="text" inputmode="decimal" enterkeyhint="next" autocomplete="off" data-field="kg" value="${esc(s.kg)}" placeholder="${esc(ph.kg || (isBW(ex) ? '–' : unit))}" aria-label="${esc(ex.name)}, ${what}, Gewicht in ${esc(unit)}${isBW(ex) ? ' (optional)' : ''}">
-      <input type="text" inputmode="numeric" pattern="[0-9]*" enterkeyhint="done" autocomplete="off" data-field="reps" value="${esc(s.reps)}" placeholder="${esc(ph.reps || repLabel)}" aria-label="${esc(ex.name)}, ${what}, ${sec ? 'Sekunden' : 'Wiederholungen'}">
-      <button type="button" class="check" aria-pressed="${s.done}" aria-label="${what} abhaken">${ICON_CHECK}</button>
-    </div>`;
-  }).join('');
+  const mainRows = [], negRows = [];
+  sets.forEach((s, i) => {
+    if (s.neg) { nNeg++; negRows.push(setRowHTML(entry, s, i, `N${nNeg}`, `Negativsatz ${nNeg}`, unit)); }
+    else { nMain++; mainRows.push(setRowHTML(entry, s, i, String(nMain), `Satz ${nMain}`, unit)); }
+  });
   const sameBtn = prev
     ? '<button type="button" class="btn btn-same" data-act="same">Wie letztes Mal</button>'
     : (ex.startgewicht != null ? '<button type="button" class="btn btn-same" data-act="same">Startgewicht eintragen</button>' : '');
+  const neg = negRows.length ? (() => {
+    const info = negInfo(id);
+    return `<div class="neg-block" aria-label="Negativsätze">
+      <div class="neg-head"><span class="neg-title">Negativsätze</span><span class="neg-last">${esc(negLabel(id))}</span></div>
+      <p class="neg-tip"><strong>Tipp:</strong> ${esc(info.text)}<br><strong>${esc(info.vorschlag)}</strong></p>
+      ${negRows.join('')}
+    </div>`;
+  })() : '';
   return `<article class="ex" data-ex="${esc(id)}">
     <div class="ex-head"><h2>${esc(ex.name)}${lastLabelHTML(id)}</h2><span class="ex-target">${esc(targetText(ex, entry.saetze))}</span></div>
-    <p class="ex-last">${prev ? `Zuletzt am ${dateShort(prev.date)}: ${esc(formatSets(prev.sets, ex, prev.einheit || ex.einheit))}` : 'Noch keine Einträge'}</p>
+    <p class="ex-last">${prev && prev.sets.some((s) => !s.neg) ? `Zuletzt am ${dateShort(prev.date)}: ${esc(formatSets(prev.sets.filter((s) => !s.neg), ex, prev.einheit || ex.einheit))}` : 'Noch keine Einträge'}</p>
     ${notes.length ? `<p class="ex-note">${notes.map(esc).join(' · ')}</p>` : ''}
     ${hint ? `<p class="hint">${ICON_UP}<span>${esc(hint)}</span></p>` : ''}
     <div class="sets">
       <div class="set-head" aria-hidden="true"><span>#</span><span>${esc(unit)}</span><span>${repLabel}</span><span></span></div>
-      ${rows}
+      ${mainRows.join('')}
     </div>
+    ${neg}
     <div class="ex-actions">
       ${sameBtn}
       <button type="button" class="btn" data-act="add" aria-label="Satz hinzufügen bei ${esc(ex.name)}">+ Satz</button>
-      <button type="button" class="btn" data-act="remove" aria-label="Letzten Satz entfernen bei ${esc(ex.name)}" ${sets.filter((s) => !s.neg).length <= 1 ? 'disabled' : ''}>− Satz</button>
+      <button type="button" class="btn" data-act="remove" aria-label="Letzten Satz entfernen bei ${esc(ex.name)}" ${nMain <= 1 ? 'disabled' : ''}>− Satz</button>
+      <button type="button" class="btn btn-neg" data-act="add-neg" aria-label="Negativsatz hinzufügen bei ${esc(ex.name)}">+ Negativsatz</button>
+      ${nNeg ? `<button type="button" class="btn" data-act="remove-neg" aria-label="Letzten Negativsatz entfernen bei ${esc(ex.name)}">− Negativsatz</button>` : ''}
     </div>
   </article>`;
 }
@@ -474,10 +553,19 @@ function onExerciseClick(e) {
     if (k < 1) return;
     if ((sets[k].kg !== '' || sets[k].reps !== '') && !confirm('Der letzte Satz enthält Werte. Trotzdem entfernen?')) return;
     sets.splice(k, 1);
+  } else if (act === 'add-neg') {
+    sets.push(emptySet(true));
+  } else if (act === 'remove-neg') {
+    let k = -1;
+    sets.forEach((s, j) => { if (s.neg) k = j; });
+    if (k === -1) return;
+    if ((sets[k].kg !== '' || sets[k].reps !== '') && !confirm('Der letzte Negativsatz enthält Werte. Trotzdem entfernen?')) return;
+    sets.splice(k, 1);
   } else if (act === 'same') {
     const prev = previous(id);
     if (prev) {
-      const pMain = prev.sets.filter((s) => !s.neg), pNeg = prev.sets.filter((s) => s.neg);
+      const pMain = prev.sets.filter((s) => !s.neg);
+      const pNeg = sets.some((s) => s.neg) || prev.sets.some((s) => s.neg) ? ((previousNeg(id) || {}).sets || []) : [];
       while (sets.filter((s) => !s.neg).length < pMain.length) sets.splice(firstNeg(), 0, emptySet());
       while (sets.filter((s) => s.neg).length < pNeg.length) sets.push(emptySet(true));
       let m = 0, n = 0;
@@ -490,7 +578,7 @@ function onExerciseClick(e) {
     } else {
       for (const s of sets) {
         if (s.kg !== '') continue;
-        const kg = s.neg ? ex.negativGewicht : ex.startgewicht;
+        const kg = s.neg ? negInfo(id).kg : ex.startgewicht;
         if (kg != null) s.kg = toInput(kg);
       }
     }
@@ -674,26 +762,37 @@ async function togglePin(i) {
 }
 
 let swapCtx = null;
+function changeText(c) {
+  if (c.from && c.to) return `Tag ${c.day}: ${exInfo(c.from).name} → ${exInfo(c.to).name}`;
+  if (c.to) return `Tag ${c.day}: + ${exInfo(c.to).name}`;
+  return `Tag ${c.day}: − ${exInfo(c.from).name}`;
+}
 function openSwap(i) {
   const day = state.day;
   const entry = state.plan.days[day][i];
   if (!entry) return;
   const ex = exInfo(entry.id);
-  const cands = Generator.swapCandidates(state.plan, day, i, state.catMap);
-  swapCtx = { day, i, cands };
-  const list = cands.length
-    ? `<ul class="swap-list">${cands.map((c, k) => {
-      const cx = exInfo(c.id);
-      const e2 = c.plan.days[day].find((x) => x.id === c.id);
+  const opts = Generator.swapOptions(state.plan, day, i, state.catMap);
+  const before = Generator.evaluate(state.plan, state.catMap);
+  swapCtx = { day, i, opts };
+  const list = opts.length
+    ? `<ul class="swap-list">${opts.map((o, k) => {
+      const cx = exInfo(o.id);
+      const e2 = o.plan.days[day].find((x) => x.id === o.id);
+      const verloren = o.evaluation.wunschFehler.filter((r) => before.ok[r.key]);
       return `<li><button type="button" class="swap-opt" data-cand="${k}">
-          <span class="pr-name">${esc(cx.name)}${lastLabelHTML(c.id)}</span>
-          <span class="pr-meta">${esc(targetText(cx, e2.saetze))} · Tag dann ca. ${Math.round(c.minutes)} min${c.evaluation.wunschFehler.length ? ` · ${esc(c.evaluation.wunschFehler.map((r) => r.text).join('; '))} fehlt` : ''}</span>
+          <span class="pr-name">${esc(cx.name)}${lastLabelHTML(o.id)}</span>
+          <span class="pr-meta">${esc(targetText(cx, e2.saetze))} · Tag ${day} dann ca. ${Math.round(o.minutes)} min</span>
+          ${o.changes.length ? `<span class="swap-changes">Passt automatisch an: ${o.changes.map((c) => esc(changeText(c))).join(' · ')}</span>` : ''}
+          ${o.evaluation.pflichtFehler.length ? `<span class="swap-warn">Pflichtregel dann nicht erfüllbar: ${esc(o.evaluation.pflichtFehler.map((r) => r.text).join('; '))}</span>` : ''}
+          ${verloren.length ? `<span class="swap-warn">Danach fehlt: ${esc(verloren.map((r) => r.text).join('; '))}</span>` : ''}
         </button></li>`;
     }).join('')}</ul>`
-    : '<p class="muted">Keine andere Übung aus diesem Slot möglich, ohne eine Pflichtregel zu verletzen oder eine Übung doppelt zu planen.</p>';
+    : '<p class="muted">In dieser Kategorie gibt es keine andere aktive Übung. Im Übungskatalog kannst du weitere hinzufügen oder aktivieren.</p>';
   openSheet(`
     <h2 id="sheet-title">${esc(ex.name)} tauschen</h2>
-    <p class="muted small">Tag ${day} · ${esc(POS_LABEL[entry.pos] || '')} · aktuell ca. ${Math.round(dayMinutes(day))} min</p>
+    <p class="muted small">Tag ${day} · ${esc(POS_LABEL[entry.pos] || '')} · aktuell ca. ${Math.round(dayMinutes(day))} min.
+      Steht die neue Übung schon an einem anderen Tag, wird dort getauscht; die übrigen Tage werden so angepasst, dass die Wochenregeln wieder stimmen. Angepinnte Übungen bleiben, wo sie sind.</p>
     ${list}
     <div class="sheet-actions">
       <button type="button" class="btn btn-secondary" data-sheet="pin">${entry.pinned ? 'Anpinnen lösen' : 'Anpinnen'}</button>
@@ -701,15 +800,15 @@ function openSwap(i) {
     </div>`);
 }
 async function applySwap(k) {
-  const c = swapCtx && swapCtx.cands[k];
-  if (!c) return;
+  const o = swapCtx && swapCtx.opts[k];
+  if (!o) return;
   const old = state.plan.days[swapCtx.day][swapCtx.i];
   const vals = state.draft.ex[old.id];
   if (vals && vals.some((s) => s.kg !== '' || s.reps !== '') && !confirm(`Für ${exInfo(old.id).name} stehen schon Eingaben. Trotzdem tauschen?`)) return;
-  state.plan = c.plan;
+  state.plan = o.plan;
   closeSheet();
   await afterPlanChange();
-  toast(`Getauscht: ${exInfo(c.id).name}`);
+  toast(`Getauscht: ${exInfo(o.id).name}${o.changes.length ? ` · ${o.changes.length} ${o.changes.length === 1 ? 'Anpassung' : 'Anpassungen'} an anderen Stellen` : ''}`);
 }
 
 function onSheetClick(e) {
@@ -827,15 +926,18 @@ function renderHistory() {
   list.innerHTML = state.sessions.map((s) => {
     const open = state.expanded.has(s.id);
     const nSets = s.exercises.reduce((a, e) => a + e.sets.length, 0);
+    const nNeg = s.exercises.reduce((a, e) => a + e.sets.filter((x) => x.neg).length, 0);
     const details = s.exercises.map((e) => {
       const ex = exInfo(e.id, e);
-      return `<div class="h-ex"><strong>${esc(ex.name)}</strong><span>${esc(formatSets(e.sets, ex, e.einheit || ex.einheit))}</span></div>`;
+      const main = e.sets.filter((x) => !x.neg), neg = e.sets.filter((x) => x.neg);
+      const einheit = e.einheit || ex.einheit;
+      return `<div class="h-ex"><strong>${esc(ex.name)}</strong>${main.length ? `<span>${esc(formatSets(main, ex, einheit))}</span>` : ''}${neg.length ? `<span class="h-neg">Negativ: ${esc(formatSets(neg.map((x) => ({ ...x, neg: false })), ex, einheit))}</span>` : ''}</div>`;
     }).join('');
     return `<li class="h-item">
       <button type="button" class="h-toggle" aria-expanded="${open}" aria-controls="hd-${s.id}" data-id="${s.id}">
         <span class="h-day" aria-label="Tag ${esc(s.day)}">${esc(s.day)}</span>
         <span><span class="h-date">${dateLong(s.date)}</span>
-        <span class="h-meta">${s.exercises.length} Übungen · ${nSets} Sätze</span></span>
+        <span class="h-meta">${s.exercises.length} Übungen · ${nSets - nNeg} Sätze${nNeg ? ` · ${nNeg} negativ` : ''}</span></span>
         ${ICON_CHEV}
       </button>
       <div class="h-details" id="hd-${s.id}" ${open ? '' : 'hidden'}>
@@ -889,14 +991,14 @@ function allExerciseOptions() {
   return out;
 }
 
-function progressData(id) {
+function progressData(id, neg = false) {
   const points = [];
   for (let k = state.sessions.length - 1; k >= 0; k--) {
     const s = state.sessions[k];
     const e = s.exercises.find((x) => x.id === id);
     if (!e || !e.sets.length) continue;
     const ex = exInfo(id, e);
-    const main = e.sets.filter((x) => !x.neg);
+    const main = e.sets.filter((x) => !!x.neg === neg).map((x) => ({ ...x, neg: false }));
     if (!main.length) continue;
     let value;
     if (isVolumeMetric(ex)) value = main.reduce((a, x) => a + x.reps, 0);
@@ -905,7 +1007,7 @@ function progressData(id) {
       if (!kgs.length) continue;
       value = Math.max(...kgs);
     }
-    points.push({ date: s.date, value, sets: e.sets, einheit: e.einheit || ex.einheit });
+    points.push({ date: s.date, value, sets: main, einheit: e.einheit || ex.einheit });
   }
   return points;
 }
@@ -921,22 +1023,28 @@ function renderProgress() {
 
   const id = state.progressId;
   const ex = exInfo(id, opts.find((o) => o.id === id));
-  const pts = progressData(id);
+  const hasNeg = progressData(id, true).length > 0;
+  if (!hasNeg) state.progressNeg = false;
+  const negMode = !!state.progressNeg;
+  const pts = progressData(id, negMode);
   const body = $('#progress-body');
+  const modeSwitch = hasNeg ? `<div class="segmented progress-mode" role="radiogroup" aria-label="Sätze">
+      <button type="button" role="radio" data-neg="0" aria-checked="${!negMode}">Arbeitssätze</button>
+      <button type="button" role="radio" data-neg="1" aria-checked="${negMode}">Negativsätze</button></div>` : '';
   if (!pts.length) {
     const l = lastLabel(id);
-    body.innerHTML = `<div class="empty"><strong>Noch keine Daten</strong>Sobald du diese Übung gespeichert hast, siehst du hier deinen Verlauf.${l ? `<br>${esc(l.text)}` : ''}</div>`;
+    body.innerHTML = `${modeSwitch}<div class="empty"><strong>Noch keine Daten</strong>Sobald du diese Übung gespeichert hast, siehst du hier deinen Verlauf.${l ? `<br>${esc(l.text)}` : ''}</div>`;
     return;
   }
   const vol = isVolumeMetric(ex);
   const unit = vol ? (isSec(ex) ? 's' : 'Wdh.') : kgUnit(ex.einheit);
-  const metric = vol ? (isSec(ex) ? 'Summe Sekunden pro Einheit' : 'Summe Wiederholungen pro Einheit') : `Höchstes Gewicht pro Einheit (${kgUnit(ex.einheit)})`;
+  const metric = (vol ? (isSec(ex) ? 'Summe Sekunden pro Einheit' : 'Summe Wiederholungen pro Einheit') : `Höchstes Gewicht pro Einheit (${kgUnit(ex.einheit)})`) + (negMode ? ' – Negativsätze' : '');
   const first = pts[0].value, last = pts[pts.length - 1].value;
   const diff = last - first;
   const diffTxt = pts.length < 2 ? '–' : `${diff > 0 ? '+' : diff < 0 ? '−' : '±'}${fmtNum(Math.abs(diff))}`;
   const recent = pts.slice(-10).reverse();
 
-  body.innerHTML = `
+  body.innerHTML = `${modeSwitch}
     <div class="stats">
       <div class="stat"><span class="stat-label">Zuletzt</span><span class="stat-value">${fmtNum(last)}</span> <span class="muted small">${unit}</span></div>
       <div class="stat"><span class="stat-label">Seit Start</span><span class="stat-value">${diffTxt}</span> <span class="muted small">${pts.length < 2 ? '' : unit}</span></div>
@@ -948,7 +1056,7 @@ function renderProgress() {
       <div class="chart-tip" id="chart-tip" hidden></div>
     </div>
     <div class="table-wrap">
-      <h2>Letzte Einheiten</h2>
+      <h2>Letzte Einheiten${negMode ? ' (negativ)' : ''}</h2>
       <table>
         <thead><tr><th>Datum</th><th>Sätze</th><th class="num">${vol ? 'Summe' : 'Max.'}</th></tr></thead>
         <tbody>${recent.map((p) => `<tr><td class="num" style="text-align:left">${fmtTable.format(parseISO(p.date))}</td><td>${esc(formatSets(p.sets, ex, p.einheit))}</td><td class="num">${fmtNum(p.value)} ${unit}</td></tr>`).join('')}</tbody>
@@ -1096,10 +1204,11 @@ function openCatalogForm(id) {
         <label>Typ<select name="typ">${opt([['grund', 'Grundübung'], ['isolation', 'Isolation']], ex.typ)}</select></label>
       </div>
       <div class="form-2">
-        <label>Negativsätze<input name="negativSaetze" inputmode="numeric" value="${esc(ex.negativSaetze || 0)}"></label>
+        <label>Negativsätze immer<input name="negativSaetze" inputmode="numeric" value="${esc(ex.negativSaetze || 0)}"></label>
         <label>Gewicht Negativ (kg)<input name="negativGewicht" inputmode="decimal" value="${esc(toInput(ex.negativGewicht ?? null))}" placeholder="–"></label>
       </div>
       <label>Hinweis<input name="hinweis" value="${esc(ex.hinweis || '')}" autocomplete="off"></label>
+      <label>Tipp für Negativsätze (leer = passender Standardtipp)<input name="negativTipp" value="${esc(ex.negativTipp || '')}" placeholder="${esc((NEGATIV_TIPPS[negativArt(ex)] || {}).text || '')}" autocomplete="off"></label>
       <label class="switch-row"><span>Maschine / Seilzug (Steigerung: nächste Stufe)</span><input type="checkbox" class="switch" name="maschine" ${ex.maschine ? 'checked' : ''}></label>
       <label class="switch-row"><span>Aktiv (wird beim Mischen verwendet)</span><input type="checkbox" class="switch" name="aktiv" ${ex.aktiv === false ? '' : 'checked'}></label>
       <p id="cat-error" class="form-error" role="alert"></p>
@@ -1133,7 +1242,8 @@ function saveCatalogForm() {
   if (v('messung') === 'sek') fields.messung = 'sek'; else fields.messung = undefined;
   fields.maschine = f.elements.maschine.checked || undefined;
   fields.negativSaetze = negativSaetze || undefined;
-  fields.negativGewicht = negativSaetze && negativGewicht != null ? negativGewicht : undefined;
+  fields.negativGewicht = negativGewicht != null ? negativGewicht : undefined;
+  fields.negativTipp = v('negativTipp') || undefined;
   if (catEditId) {
     setCatalogFields(catEditId, fields);
   } else {
@@ -1406,6 +1516,10 @@ function bindEvents() {
 
   $('#history-list').addEventListener('click', onHistoryClick);
   $('#progress-exercise').addEventListener('change', (e) => { state.progressId = e.target.value; renderProgress(); });
+  $('#progress-body').addEventListener('click', (e) => {
+    const b = e.target.closest('[data-neg]');
+    if (b) { state.progressNeg = b.dataset.neg === '1'; renderProgress(); }
+  });
 
   $('#theme-picker').addEventListener('click', (e) => {
     const b = e.target.closest('button');

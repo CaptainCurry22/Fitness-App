@@ -91,8 +91,9 @@
   }
 
   /** Tag kürzen, wenn er zu lang ist: 4 Sätze → 3, dann Finisher, dann Zusatzübung weglassen */
-  function fitDay(entries, catalog) {
+  function fitDay(entries, catalog, keepIds) {
     const map = catMapOf(catalog);
+    const keep = new Set(keepIds || []);
     let list = entries.map((e) => ({ ...e }));
     let guard = 0;
     while (dayMinutes(list, map) > DAUER.maxMin && guard++ < 50) {
@@ -102,9 +103,9 @@
         reducible[0].saetze = 3;
         continue;
       }
-      const fin = list.findIndex((e) => e.optional === 'finisher');
+      const fin = list.findIndex((e) => e.optional === 'finisher' && !keep.has(e.id));
       if (fin !== -1) { list.splice(fin, 1); continue; }
-      const extra = list.findIndex((e) => e.optional === 'extra');
+      const extra = list.findIndex((e) => e.optional === 'extra' && !keep.has(e.id));
       if (extra !== -1) { list.splice(extra, 1); continue; }
       break;
     }
@@ -278,41 +279,171 @@
   }
 
   /* ---------- Tauschen ---------- */
-  function applySwap(plan, day, index, newId, catalog) {
+  /** Sätze auf Katalogwert zurücksetzen und Tag neu einpassen */
+  function refitDay(entries, map, keepIds) {
+    return fitDay(entries.map((e) => ({ ...e, saetze: map.has(e.id) ? map.get(e.id).saetze : e.saetze })), map, keepIds);
+  }
+
+  /**
+   * Setzt newId an Tag/Index. Steht newId schon an anderer Stelle im Plan,
+   * bekommt diese Stelle die bisherige Übung (direkter Tausch), sonst wird sie frei.
+   */
+  function placeExercise(plan, day, index, newId, catalog, keepIds) {
     const map = catMapOf(catalog);
     const next = clonePlan(plan);
     const old = next.days[day][index];
     const ex = map.get(newId);
+    let where = null;
+    for (const d of DAYS) next.days[d].forEach((e, i) => { if (e.id === newId && !(d === day && i === index)) where = { d, i }; });
     const entry = { id: newId, pos: old.pos, saetze: ex.saetze };
     if (old.optional) entry.optional = old.optional;
     if (old.pinned) entry.pinned = true;
     next.days[day][index] = entry;
-    next.days[day] = fitDay(next.days[day], map);
+    const changed = new Set([day]);
+    if (where) {
+      const other = next.days[where.d][where.i];
+      const oldEx = map.get(old.id);
+      if (oldEx && oldEx.aktiv !== false && fitsPos(oldEx, other.pos)) {
+        const back = { id: old.id, pos: other.pos, saetze: oldEx.saetze };
+        if (other.optional) back.optional = other.optional;
+        if (other.pinned) back.pinned = true;
+        next.days[where.d][where.i] = back;
+      } else {
+        next.days[where.d][where.i] = null;       // Platz wird bei der Reparatur neu belegt
+      }
+      changed.add(where.d);
+    }
+    for (const d of changed) next.days[d] = refitDay(next.days[d].filter(Boolean), map, d === day ? [newId, ...(keepIds || [])] : keepIds);
     return next;
   }
 
-  /** Mögliche Tauschpartner: gleicher Slot, nicht schon im Plan, keine neue Pflichtregel-Verletzung */
-  function swapCandidates(plan, day, index, catalog, prevPlan) {
+  /** Bewertung für die Reparatur: Pflichtregeln und die Wunschregeln, die vorher erfüllt waren */
+  function ruleScore(ev, wunschVorher) {
+    return ev.pflichtFehler.length * 1000 + ev.wunschFehler.filter((r) => wunschVorher.has(r.key)).reduce((s, r) => s + r.gewicht, 0);
+  }
+  const devOf = (ev) => DAYS.reduce((s, d) => s + Math.abs(ev.minutes[d] - DAUER.zielMin), 0);
+
+  /** Fehlende Pflichtplätze (Beine … Arme/Ergänzung) eines Tages mit der besten freien Übung füllen */
+  function fillGaps(plan, map, lockedKeys) {
+    let cur = plan;
+    for (const d of DAYS) {
+      for (const pos of POSITIONEN) {
+        if (pos.key === 'finisher' || cur.days[d].some((e) => e.pos === pos.key)) continue;
+        const used = new Set(planIds(cur));
+        let best = null;
+        for (const ex of activeOf(map)) {
+          if (used.has(ex.id) || !fitsPos(ex, pos.key)) continue;
+          const next = clonePlan(cur);
+          next.days[d] = refitDay([...next.days[d], { id: ex.id, pos: pos.key, saetze: ex.saetze }], map, lockedKeys[d]);
+          const sc = evaluate(next, map).score;
+          if (!best || sc < best.sc) best = { plan: next, sc };
+        }
+        if (best) cur = best.plan;
+      }
+    }
+    return cur;
+  }
+
+  /**
+   * Passt die übrigen Übungen so an, dass die Regeln wieder stimmen.
+   * Gesperrt (locked) bleiben: die gerade gewählte Übung und angepinnte Übungen.
+   * Schrittweise die jeweils beste Einzeländerung (Ersetzen oder Tauschen zwischen Tagen).
+   */
+  function repair(plan, catalog, opts = {}) {
+    const map = catMapOf(catalog);
+    const locked = opts.locked || {};                 // { A: ['id'], ... }
+    const wunschVorher = opts.wunschVorher || new Set(WUNSCH.map((r) => r.key));
+    const maxSteps = opts.maxSteps || 4;
+    const isLocked = (d, e) => e.pinned || (locked[d] || []).includes(e.id);
+    const lockedOk = (p) => DAYS.every((d) => (locked[d] || []).every((id) => p.days[d].some((x) => x.id === id)));
+    let cur = fillGaps(plan, map, locked);
+    let ev = evaluate(cur, map);
+    let score = ruleScore(ev, wunschVorher);
+    for (let step = 0; step < maxSteps && score > 0; step++) {
+      let best = null;
+      const consider = (next) => {
+        if (!lockedOk(next)) return;
+        const e2 = evaluate(next, map);
+        const sc = ruleScore(e2, wunschVorher);
+        // nur Schritte, die eine Regel reparieren; bei Gleichstand näher an 60 min
+        if (sc < score && (!best || sc < best.sc || (sc === best.sc && devOf(e2) < best.dev))) best = { plan: next, sc, dev: devOf(e2) };
+      };
+      for (const d of DAYS) {
+        cur.days[d].forEach((e, i) => {
+          if (isLocked(d, e)) return;
+          for (const ex of activeOf(map)) {
+            if (ex.id === e.id || !fitsPos(ex, e.pos)) continue;
+            const blocked = DAYS.some((d2) => cur.days[d2].some((x) => x.id === ex.id && isLocked(d2, x)));
+            if (!blocked) consider(placeExercise(cur, d, i, ex.id, map, locked[d]));
+          }
+        });
+        // zweite Arme-/Ergänzungsübung, wenn die Zeit reicht
+        if (cur.days[d].filter((e) => e.pos === 'arme').length < 2) {
+          const used = new Set(planIds(cur));
+          for (const ex of activeOf(map)) {
+            if (used.has(ex.id) || !fitsPos(ex, 'arme')) continue;
+            const next = clonePlan(cur);
+            next.days[d] = refitDay([...next.days[d], { id: ex.id, pos: 'arme', saetze: ex.saetze, optional: 'extra' }], map, locked[d]);
+            if (next.days[d].some((x) => x.id === ex.id)) consider(next);
+          }
+        }
+      }
+      if (!best) break;
+      cur = best.plan;
+      score = best.sc;
+    }
+    return cur;
+  }
+
+  /** Unterschiede zwischen zwei Plänen je Tag: [{ day, from, to }] */
+  function planChanges(a, b, skip) {
+    const out = [];
+    for (const d of DAYS) {
+      const ia = (a.days[d] || []).map((e) => e.id), ib = (b.days[d] || []).map((e) => e.id);
+      const removed = (a.days[d] || []).filter((e) => !ib.includes(e.id));
+      const added = (b.days[d] || []).filter((e) => !ia.includes(e.id));
+      for (const r of removed) {
+        const k = added.findIndex((x) => x.pos === r.pos);
+        const to = k === -1 ? null : added.splice(k, 1)[0].id;
+        out.push({ day: d, from: r.id, to });
+      }
+      for (const x of added) out.push({ day: d, from: null, to: x.id });
+    }
+    return out.filter((c) => !(skip && c.day === skip.day && (c.from === skip.from || c.to === skip.to)));
+  }
+
+  /**
+   * Alle Übungen derselben Kategorie (gleicher Slot) als Tauschpartner.
+   * Für jede Option wird der Plan so angepasst, dass die Regeln wieder stimmen;
+   * `changes` nennt die dafür nötigen Änderungen an anderen Stellen.
+   */
+  function swapOptions(plan, day, index, catalog) {
     const map = catMapOf(catalog);
     const entry = plan.days[day][index];
-    const used = new Set(planIds(plan));
-    const before = new Set(evaluate(plan, map, prevPlan).pflichtFehler.map((r) => r.key));
+    const before = evaluate(plan, map);
+    const wunschVorher = new Set(WUNSCH.map((r) => r.key).filter((k) => before.ok[k]));
     const out = [];
     for (const ex of activeOf(map)) {
-      if (used.has(ex.id) || !fitsPos(ex, entry.pos)) continue;
-      const next = applySwap(plan, day, index, ex.id, map);
-      if (!next.days[day].some((e) => e.id === ex.id)) continue; // wäre aus Zeitgründen rausgefallen
-      const ev = evaluate(next, map, prevPlan);
-      if (ev.pflichtFehler.some((r) => !before.has(r.key))) continue;
-      out.push({ id: ex.id, plan: next, evaluation: ev, minutes: ev.minutes[day] });
+      if (ex.id === entry.id || !fitsPos(ex, entry.pos)) continue;
+      let next = placeExercise(plan, day, index, ex.id, map);
+      const locked = { [day]: [ex.id] };
+      if (ruleScore(evaluate(next, map), wunschVorher) > 0) next = repair(next, map, { locked, wunschVorher });
+      const ev = evaluate(next, map);
+      const changes = planChanges(plan, next, { day, from: entry.id, to: ex.id });
+      out.push({ id: ex.id, plan: next, evaluation: ev, minutes: ev.minutes[day], changes });
     }
-    return out;
+    // gültige zuerst, dann mit wenigen Änderungen
+    return out.sort((a, b) => (a.evaluation.pflichtOk === b.evaluation.pflichtOk ? 0 : a.evaluation.pflichtOk ? -1 : 1) || a.changes.length - b.changes.length);
   }
+
+  /** Kompatibel zu Version 2: einfacher Austausch gegen eine freie Übung */
+  function applySwap(plan, day, index, newId, catalog) { return placeExercise(plan, day, index, newId, catalog); }
+  function swapCandidates(plan, day, index, catalog) { return swapOptions(plan, day, index, catalog); }
 
   const api = {
     DAYS, POSITIONEN, DAUER, REGEL_IDS, PFLICHT, WUNSCH,
     makeRng, slotsOf, fitsPos, hasGroup, exerciseSeconds, dayMinutes, sortDay, fitDay,
-    evaluate, generate, applySwap, swapCandidates, clonePlan, planIds,
+    evaluate, generate, applySwap, swapCandidates, swapOptions, placeExercise, repair, planChanges, clonePlan, planIds,
   };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else root.Generator = api;

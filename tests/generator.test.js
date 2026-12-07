@@ -201,23 +201,68 @@ test('Unmögliche Regeln: bester Plan wird geliefert und die Regel benannt', () 
   assert.deepEqual(r.evaluation.pflichtFehler.map((x) => x.key), ['seitheben']);
 });
 
-test('Tauschen: nur gleicher Slot, keine Doppelten, keine neue Regelverletzung', () => {
+test('Tauschen: jede Übung derselben Kategorie ist wählbar, Pflichtregeln bleiben erfüllt', () => {
+  for (let seed = 1; seed <= 5; seed++) {
+    const { plan } = G.generate(KATALOG, { rng: G.makeRng(seed) });
+    for (const d of G.DAYS) {
+      plan.days[d].forEach((e, i) => {
+        const erwartet = KATALOG.filter((x) => x.id !== e.id && G.fitsPos(x, e.pos)).map((x) => x.id).sort();
+        const opts = G.swapOptions(plan, d, i, KATALOG);
+        assert.deepEqual(opts.map((o) => o.id).sort(), erwartet, `Seed ${seed}, Tag ${d}, ${e.id}`);
+        for (const o of opts) {
+          assert.ok(o.plan.days[d].some((x) => x.id === o.id && x.pos === e.pos), `${o.id} steht an Tag ${d}`);
+          assert.deepEqual(o.evaluation.pflichtFehler.map((r) => r.key), [], `Seed ${seed}: ${e.id} → ${o.id}`);
+          const ids = G.planIds(o.plan);
+          assert.equal(new Set(ids).size, ids.length, 'keine Übung doppelt');
+        }
+      });
+    }
+  }
+});
+
+test('Tauschen: Übung von einem anderen Tag → dort wird direkt getauscht', () => {
+  const p = samplePlan();
+  const i = p.days.A.findIndex((e) => e.id === 'seitheben_kh');
+  const o = G.swapOptions(p, 'A', i, KATALOG).find((x) => x.id === 'seitheben_maschine');
+  assert.ok(o.plan.days.A.some((e) => e.id === 'seitheben_maschine'));
+  assert.ok(o.plan.days.B.some((e) => e.id === 'seitheben_kh'), 'Tag B bekommt die bisherige Übung');
+  assert.deepEqual(o.changes, [{ day: 'B', from: 'seitheben_maschine', to: 'seitheben_kh' }]);
+
+  const k = p.days.A.findIndex((e) => e.id === 'kniebeugen');
+  const o2 = G.swapOptions(p, 'A', k, KATALOG).find((x) => x.id === 'beinpresse');
+  assert.ok(o2.plan.days.C.some((e) => e.id === 'kniebeugen'));
+  assert.ok(o2.evaluation.ok.beine);
+});
+
+test('Tauschen: andere Tage werden angepasst, damit die Wochenregeln wieder stimmen', () => {
+  const p = samplePlan();
+  // Schrägbankdrücken ist die einzige brust-oben-Übung → ein anderer Tag muss sie übernehmen
+  const i = p.days.A.findIndex((e) => e.id === 'schraegbank_kh');
+  const o = G.swapOptions(p, 'A', i, KATALOG).find((x) => x.id === 'brustpresse_frei_gerade');
+  assert.ok(o.plan.days.A.some((e) => e.id === 'brustpresse_frei_gerade'));
+  assert.ok(o.evaluation.ok.schraegbank, 'Schrägbankdrücken ist an einem anderen Tag');
+  assert.ok(o.changes.some((c) => c.to === 'schraegbank_kh' && c.day !== 'A'));
+  // Hammer Curls (einziger Bizeps) gegen Face Pulls (einzige hintere Schulter) → beide Regeln reparieren
+  const h = p.days.A.findIndex((e) => e.id === 'hammer_curls');
+  const o2 = G.swapOptions(p, 'A', h, KATALOG).find((x) => x.id === 'reverse_butterfly');
+  assert.ok(o2.evaluation.ok.bizeps);
+  assert.ok(o2.evaluation.ok.hinten);
+});
+
+test('Tauschen: angepinnte Übungen anderer Tage bleiben unverändert', () => {
+  const p = samplePlan();
+  p.days.B.forEach((e) => { e.pinned = true; });
+  p.days.C.forEach((e) => { e.pinned = true; });
+  const i = p.days.A.findIndex((e) => e.id === 'schraegbank_kh');
+  for (const o of G.swapOptions(p, 'A', i, KATALOG)) {
+    if (o.changes.some((c) => c.day !== 'A' && c.from === o.id)) continue; // ausdrücklich gewählter Tausch
+    assert.deepEqual(o.plan.days.B.map((e) => e.id).sort(), p.days.B.map((e) => e.id).sort(), o.id);
+  }
+});
+
+test('Tauschen: Pin und Platz gehen auf die neue Übung über', () => {
   const p = samplePlan();
   const idx = p.days.B.findIndex((e) => e.id === 'klimmzuege');
-  const cands = G.swapCandidates(p, 'B', idx, KATALOG);
-  assert.ok(cands.length > 0);
-  for (const c of cands) {
-    assert.ok(G.fitsPos(ex(c.id), 'vertikal'));
-    assert.ok(!G.planIds(p).includes(c.id));
-    assert.ok(c.evaluation.pflichtOk);
-  }
-  // Schrägbankdrücken ist die einzige brust-oben-Übung → Tausch würde die Pflichtregel brechen
-  const sIdx = p.days.A.findIndex((e) => e.id === 'schraegbank_kh');
-  assert.deepEqual(G.swapCandidates(p, 'A', sIdx, KATALOG).map((c) => c.id), []);
-  // Alle drei Seitheben-Varianten sind schon im Plan → kein Tauschpartner
-  const shIdx = p.days.A.findIndex((e) => e.pos === 'seitheben');
-  assert.deepEqual(G.swapCandidates(p, 'A', shIdx, KATALOG), []);
-  // Tausch übernimmt Pin und Platz
   p.days.B[idx].pinned = true;
   const next = G.applySwap(p, 'B', idx, 'high_row', KATALOG);
   const e = next.days.B.find((x) => x.id === 'high_row');

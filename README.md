@@ -56,8 +56,10 @@ Dann <http://localhost:8000> öffnen.
 Du siehst erst eine Vorschau („Übernehmen“ / „Nochmal mischen“), danach lässt sich das letzte Mischen mit **Rückgängig** zurücknehmen.
 Der Plan bleibt gespeichert, bis du wieder mischst.
 
-- **Tauschen:** Übung in der Tagesübersicht antippen → Alternative aus demselben Slot wählen.
-  Es werden nur Übungen angeboten, die keine Pflichtregel verletzen.
+- **Tauschen:** Übung in der Tagesübersicht antippen → jede andere Übung derselben Kategorie wählen.
+  Steht sie schon an einem anderen Tag, wird dort direkt getauscht. Danach passt die App die übrigen Tage
+  automatisch an, damit die Wochenregeln wieder stimmen (z. B. wandert Schrägbankdrücken an einen anderen Tag).
+  Bei jeder Option steht, was sich dadurch zusätzlich ändert. Angepinnte Übungen bleiben unverändert.
 - **Anpinnen:** Stecknadel antippen → die Übung bleibt beim nächsten Mischen an ihrem Tag.
 
 Aufbau jedes Tages: Beine → Brust → Rücken vertikal → Rücken horizontal → Seitheben → Arme/Ergänzung → Finisher
@@ -68,6 +70,15 @@ Wunschregeln: hintere Schulter, Schulterdrücken/Schultermaschine, 2× Core, Abw
 
 Geschätzte Dauer je Übung = Sätze × (Arbeitszeit + Pause) + 1:30 min Wechsel.
 Die Arbeitszeit beträgt 45 Sek. pro Satz, bei 21ern 75 Sek. und bei Plank die Haltezeit.
+
+### Negativsätze
+
+Bei jeder Übung fügt **+ Negativsatz** einen Negativsatz hinzu (nur die Absenkphase betont).
+Dazu erscheint ein Tipp zur Ausführung und ein Gewichtsvorschlag, passend zur Übung
+(freie Grundübung, Maschine, Kurzhantel-Isolation, Körpergewicht, Core). Die Tipps stehen in `catalog.js`
+(`NEGATIV_TIPPS`); im Übungskatalog der App kannst du pro Übung einen eigenen Tipp hinterlegen.
+Negativsätze werden getrennt geführt: eigene Zeile im Verlauf, eigener „Zuletzt negativ“-Wert,
+eigene Auswertung unter Fortschritt („Negativsätze“). Für Progression und Höchstgewicht zählen nur die Arbeitssätze.
 
 ### Übungen ändern
 
