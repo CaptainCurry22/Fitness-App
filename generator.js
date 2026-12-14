@@ -2,40 +2,28 @@
  * Plan-Generator: verteilt die Übungen aus dem Katalog auf die Tage A, B, C.
  * Läuft im Browser (window.Generator) und in Node (require) für die Unit-Tests.
  *
+ * Aufgabenteilung:
+ *   catalog.js   Übungen und ihre Daten          config.js    alle Zahlen, Gewichte, Zielwerte
+ *   analysis.js  messen, Regeln, Qualität, Diagnose
+ *   generator.js (diese Datei) bauen, suchen, kürzen, reparieren, tauschen
+ *
  * Ein Plan: { createdAt, days: { A: [Eintrag], B: [...], C: [...] } }
  * Eintrag:  { id, pos, saetze, optional?: 'extra' | 'finisher', pinned?: true }
+ *
+ * Ablauf von generate(): mehrere zufällige Startpläne (gewichtet nach fehlendem Wochenvolumen),
+ * Pflichtregeln hart prüfen (sonst reparieren), alle gültigen Kandidaten nach Qualität bewerten,
+ * die besten lokal verbessern und den qualitativ besten wählen (bei Gleichstand entscheidet der Zufall).
  */
 (function (root) {
   'use strict';
 
-  const DAYS = ['A', 'B', 'C'];
+  const isNode = typeof module !== 'undefined' && module.exports;
+  const A = isNode ? require('./analysis.js') : root.Analysis;
+  const { CONFIG } = isNode ? require('./config.js') : root.TrainingConfig;
+  const { DAYS, POSITIONEN, POS_INDEX, slotsOf, fitsPos, hasGroup, catMapOf, activeOf, planIds } = A;
 
-  /** Aufbau eines Tages, in dieser Reihenfolge */
-  const POSITIONEN = [
-    { key: 'beine', label: 'Beine', slots: ['beine'] },
-    { key: 'brust', label: 'Brust', slots: ['brust', 'brust-oben'] },
-    { key: 'vertikal', label: 'Rücken vertikal', slots: ['vertikal'] },
-    { key: 'horizontal', label: 'Rücken horizontal', slots: ['horizontal'] },
-    { key: 'seitheben', label: 'Seitheben', slots: ['seitheben'] },
-    { key: 'arme', label: 'Arme / Ergänzung', slots: ['arme', 'ergaenzung'] },
-    { key: 'finisher', label: 'Finisher', slots: ['finisher'] },
-  ];
-  const POS_INDEX = Object.fromEntries(POSITIONEN.map((p, i) => [p.key, i]));
-
-  const DAUER = {
-    arbeitSek: 45,        // Arbeitszeit pro Satz
-    wechselSek: 90,       // Wechsel / Aufwärmen pro Übung
-    minMin: 50,           // Zielbereich pro Tag (Minuten)
-    maxMin: 70,
-    zielMin: 60,
-  };
-
-  /** IDs, auf die sich Regeln beziehen */
-  const REGEL_IDS = {
-    beinePflicht: ['kniebeugen', 'rumaenisches_kh', 'beinpresse'],
-    schulterdruecken: ['schulterdruecken_kh', 'schultermaschine'],
-  };
-  const NAMEN_BEINE = 'Kniebeugen, Rumänisches Kreuzheben und Beinpresse';
+  /** Kompatibilität: Dauergrenzen in Minuten */
+  const DAUER = { ...CONFIG.dauer, zielMin: CONFIG.dauer.zielMin, zielMax: CONFIG.dauer.zielMax };
 
   /* ---------- Hilfen ---------- */
   function makeRng(seed) {
@@ -49,246 +37,325 @@
       return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
     };
   }
-  const slotsOf = (ex) => (Array.isArray(ex.slot) ? ex.slot : String(ex.slot || '').split(/\s*[,|]\s*/)).filter(Boolean);
-  const fitsPos = (ex, posKey) => {
-    const pos = POSITIONEN[POS_INDEX[posKey]];
-    return !!pos && slotsOf(ex).some((s) => pos.slots.includes(s));
-  };
-  const hasGroup = (ex, name) => String(ex.gruppe || '').toLowerCase().split('/').map((s) => s.trim()).includes(name.toLowerCase());
-  const catMapOf = (catalog) => (catalog instanceof Map ? catalog : new Map(catalog.map((e) => [e.id, e])));
-  const activeOf = (catalog) => [...catMapOf(catalog).values()].filter((e) => e.aktiv !== false);
-  const clonePlan = (plan) => ({ ...plan, days: Object.fromEntries(DAYS.map((d) => [d, (plan.days[d] || []).map((e) => ({ ...e }))])) });
-  const planIds = (plan) => DAYS.flatMap((d) => (plan.days[d] || []).map((e) => e.id));
-
-  /* ---------- Dauer ---------- */
-  /** Sekunden für eine Übung: Sätze × (Arbeit + Pause) + Wechsel */
-  function exerciseSeconds(ex, saetze) {
-    const n = (saetze ?? ex.saetze) + (ex.negativSaetze || 0);
-    const arbeit = ex.arbeitSek || (ex.messung === 'sek' ? (ex.wdhMax || 60) : DAUER.arbeitSek);
-    const pause = ex.pauseSek ?? 120;
-    return n * (arbeit + pause) + DAUER.wechselSek;
-  }
-  function dayMinutes(entries, catalog) {
-    const map = catMapOf(catalog);
-    return entries.reduce((sum, e) => {
-      const ex = map.get(e.id);
-      return sum + (ex ? exerciseSeconds(ex, e.saetze) : 0);
-    }, 0) / 60;
-  }
-
-  /* ---------- Reihenfolge: Grund vor Isolation, Finisher (Core) am Ende ---------- */
-  function sortDay(entries, catalog) {
-    const map = catMapOf(catalog);
-    const rank = (e) => {
-      const ex = map.get(e.id) || {};
-      if (e.pos === 'finisher') return 2;
-      return ex.typ === 'grund' ? 0 : 1;
-    };
-    return entries
-      .map((e, i) => ({ e, i }))
-      .sort((a, b) => rank(a.e) - rank(b.e) || POS_INDEX[a.e.pos] - POS_INDEX[b.e.pos] || a.i - b.i)
-      .map((x) => x.e);
-  }
-
-  /** Tag kürzen, wenn er zu lang ist: 4 Sätze → 3, dann Finisher, dann Zusatzübung weglassen */
-  function fitDay(entries, catalog, keepIds) {
-    const map = catMapOf(catalog);
-    const keep = new Set(keepIds || []);
-    let list = entries.map((e) => ({ ...e }));
-    let guard = 0;
-    while (dayMinutes(list, map) > DAUER.maxMin && guard++ < 50) {
-      const reducible = list.filter((e) => e.saetze > 3);
-      if (reducible.length) {
-        reducible.sort((a, b) => b.saetze - a.saetze);
-        reducible[0].saetze = 3;
-        continue;
-      }
-      const fin = list.findIndex((e) => e.optional === 'finisher' && !keep.has(e.id));
-      if (fin !== -1) { list.splice(fin, 1); continue; }
-      const extra = list.findIndex((e) => e.optional === 'extra' && !keep.has(e.id));
-      if (extra !== -1) { list.splice(extra, 1); continue; }
-      break;
-    }
-    return sortDay(list, map);
-  }
-
-  /* ---------- Regeln ---------- */
-  const PFLICHT = [
-    { key: 'beine', text: `${NAMEN_BEINE} je genau 1× pro Woche` },
-    { key: 'seitheben', text: 'Jeden Tag eine Seitheben-Variante' },
-    { key: 'schraegbank', text: 'Schrägbankdrücken mindestens 1× pro Woche' },
-    { key: 'bizeps', text: 'Mindestens 1× Bizeps pro Woche' },
-    { key: 'trizeps', text: 'Mindestens 1× Trizeps pro Woche (Dips zählen)' },
-    { key: 'doppelt', text: 'Keine Übung zweimal pro Woche' },
-    { key: 'dauer', text: `Jeder Tag ${DAUER.minMin}–${DAUER.maxMin} Minuten` },
-  ];
-  /* Wunschregeln. Bei Konflikten werden sie in dieser Reihenfolge zuerst gelockert:
-     die erste Regel hat das kleinste Gewicht. */
-  const WUNSCH = [
-    { key: 'hinten', text: 'Mindestens 1× hintere Schulter', gewicht: 10 },
-    { key: 'schulterdruecken', text: 'Mindestens 1× Schulterdrücken oder Schultermaschine', gewicht: 20 },
-    { key: 'core', text: 'Mindestens 2× Core pro Woche', gewicht: 40 },
-    { key: 'abwechslung', text: 'Abwechslung: mindestens die Hälfte der austauschbaren Übungen neu', gewicht: 80 },
-  ];
-  const AUSTAUSCHBAR = ['brust', 'vertikal', 'horizontal', 'arme', 'finisher'];
-
-  function evaluate(plan, catalog, prevPlan) {
-    const map = catMapOf(catalog);
-    const all = DAYS.flatMap((d) => (plan.days[d] || []).map((e) => ({ ...e, day: d, ex: map.get(e.id) || { id: e.id } })));
-    const count = (pred) => all.filter(pred).length;
-    const minutes = Object.fromEntries(DAYS.map((d) => [d, dayMinutes(plan.days[d] || [], map)]));
-    const ids = all.map((x) => x.id);
-
-    const activeLegs = REGEL_IDS.beinePflicht.filter((id) => map.has(id) && map.get(id).aktiv !== false);
-    let neu = 0, austauschbar = 0;
-    if (prevPlan) {
-      const prevIds = new Set(planIds(prevPlan));
-      for (const x of all) if (AUSTAUSCHBAR.includes(x.pos)) { austauschbar++; if (!prevIds.has(x.id)) neu++; }
-    }
-    const ok = {
-      beine: activeLegs.every((id) => ids.filter((x) => x === id).length === 1),
-      seitheben: DAYS.every((d) => (plan.days[d] || []).some((e) => fitsPos(map.get(e.id) || {}, 'seitheben'))),
-      schraegbank: all.some((x) => slotsOf(x.ex).includes('brust-oben')),
-      bizeps: all.some((x) => hasGroup(x.ex, 'Bizeps')),
-      trizeps: all.some((x) => hasGroup(x.ex, 'Trizeps')),
-      doppelt: new Set(ids).size === ids.length,
-      dauer: DAYS.every((d) => minutes[d] >= DAUER.minMin - 1e-9 && minutes[d] <= DAUER.maxMin + 1e-9),
-      hinten: all.some((x) => hasGroup(x.ex, 'hintere Schulter')),
-      schulterdruecken: all.some((x) => REGEL_IDS.schulterdruecken.includes(x.id)),
-      core: count((x) => hasGroup(x.ex, 'Core')) >= 2,
-      abwechslung: !prevPlan || austauschbar === 0 || neu / austauschbar >= 0.5,
-    };
-    const pflichtFehler = PFLICHT.filter((r) => !ok[r.key]);
-    const wunschFehler = WUNSCH.filter((r) => !ok[r.key]);
-    const abweichung = DAYS.reduce((s, d) => s + Math.abs(minutes[d] - DAUER.zielMin), 0);
-    const score = pflichtFehler.length * 1000 + wunschFehler.reduce((s, r) => s + r.gewicht, 0) + abweichung / 10;
-    return { ok, pflichtFehler, wunschFehler, pflichtOk: pflichtFehler.length === 0, minutes, score, neu, austauschbar };
-  }
-
-  /* ---------- Generieren ---------- */
-  /** Bedarf für die Arme/Ergänzung-Plätze: was in der Woche noch fehlt */
-  const BEDARF = [
-    (ex) => hasGroup(ex, 'Bizeps'),
-    (ex) => hasGroup(ex, 'Trizeps'),
-    (ex) => hasGroup(ex, 'hintere Schulter'),
-    (ex) => REGEL_IDS.schulterdruecken.includes(ex.id),
-  ];
-  function weightedPick(cands, prevIds, rng, bonus) {
-    if (!cands.length) return null;
-    // Abwechslung bevorzugen (×3), fehlende Muskelgruppen bevorzugen (×4)
-    const w = cands.map((c) => (prevIds.has(c.id) ? 1 : 3) * (bonus && bonus(c) ? 4 : 1));
-    let r = rng() * w.reduce((a, b) => a + b, 0);
-    for (let i = 0; i < cands.length; i++) { r -= w[i]; if (r < 0) return cands[i]; }
-    return cands[cands.length - 1];
-  }
   function shuffled(arr, rng) {
     const a = arr.slice();
     for (let i = a.length - 1; i > 0; i--) { const j = Math.floor(rng() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; }
     return a;
   }
+  const clonePlan = (plan) => ({ ...plan, days: Object.fromEntries(DAYS.map((d) => [d, (plan.days[d] || []).map((e) => ({ ...e }))])) });
+  const flat = (days, except) => DAYS.filter((d) => d !== except).flatMap((d) => (days[d] || []).filter(Boolean));
+  const signature = (plan) => DAYS.map((d) => (plan.days[d] || []).map((e) => `${e.id}:${e.saetze}`).sort().join(',')).join('|');
 
-  function buildAttempt(active, pinnedPlan, prevIds, rng) {
-    const map = new Map(active.map((e) => [e.id, e]));
+  /* ---------- Wochenvolumen als einfache Vektoren (für schnelle Rechnungen) ---------- */
+  const newVol = (ctx) => ({ woche: new Float64Array(ctx.mus.length), direkt: new Float64Array(ctx.mus.length) });
+  function volAdd(vol, inf, sets) { for (const [i, f, prim] of inf.nz) { vol.woche[i] += f * sets; if (prim) vol.direkt[i] += f * sets; } }
+  const volCopy = (v) => ({ woche: v.woche.slice(), direkt: v.direkt.slice() });
+  function volOf(entries, ctx) { const v = newVol(ctx); for (const e of entries) volAdd(v, A.infoOf(ctx, e.id), e.saetze || 0); return v; }
+
+  /** Nutzen einer Übung für das Wochenvolumen: deckt fehlendes Volumen ab (+), erzeugt Überschuss (−) */
+  function gain(ctx, inf, sets, vol) {
+    let g = 0;
+    for (const [i, f, prim] of inf.nz) {
+      const m = ctx.cfg.muskeln[ctx.mus[i]];
+      if (!(m.gewicht > 0)) continue;
+      const add = f * sets;
+      if (m.min > 0) g += m.gewicht * Math.min(add, Math.max(0, m.min - vol.woche[i])) / m.min;
+      if (prim && m.direktMin > 0) g += 0.5 * m.gewicht * Math.min(add, Math.max(0, m.direktMin - vol.direkt[i])) / m.direktMin;
+      const ueber = Math.max(0, vol.woche[i] + add - m.max) - Math.max(0, vol.woche[i] - m.max);
+      if (ueber > 0) g -= m.gewicht * ueber / m.max;
+    }
+    return g;
+  }
+
+  /* ---------- Tag kürzen ---------- */
+  /** Untergrenze der Sätze, bis zu der eine Übung gekürzt werden darf */
+  const satzFloor = (ex, cfg) => Math.min(ex.saetze ?? 3, (cfg.dauer.saetzeMin[ex.typ] ?? 3));
+
+  /**
+   * Kürzt einen zu langen Tag (über der Obergrenze) in dieser Reihenfolge:
+   *   1. unnötiges Zusatzvolumen: optionale Übungen, deren Volumen die Woche nicht braucht
+   *   2. Sätze reduzieren (nur bis zur sinnvollen Untergrenze), dort, wo am wenigsten Volumen verloren geht
+   *   3. optionale Ergänzungsübungen (Zusatz, Finisher) entfernen
+   *   4. zuletzt Übungen entfernen, die nur Wünsche bedienen (Pflichtregeln und keepIds bleiben)
+   * opts.others: Einträge der anderen Tage (für das Wochenvolumen)
+   */
+  function fitDay(entries, catalog, keepIds, opts = {}) {
+    const cfg = opts.config || CONFIG;
+    const ctx = A.getCtx(catalog, cfg);
+    const keep = new Set(keepIds || []);
+    let list = entries.map((e) => ({ ...e }));
+    const others = volOf(opts.others || [], ctx);
+    const minutes = (l) => A.dayTimeline(A.sortDay(l, ctx.map, cfg), ctx).minuten;
+    const volOfDay = (l) => { const v = volCopy(others); for (const e of l) volAdd(v, A.infoOf(ctx, e.id), e.saetze || 0); return v; };
+    let guard = 0;
+    while (minutes(list) > cfg.dauer.maxMin && guard++ < 80) {
+      const vol = volOfDay(list);
+      const base = A.volumenWert(vol, ctx);
+      const lossOf = (e, sets) => { const v = volCopy(vol); volAdd(v, A.infoOf(ctx, e.id), -sets); return base - A.volumenWert(v, ctx); };
+      const free = list.filter((e) => !keep.has(e.id) && !e.pinned);
+      // 1. unnötiges Zusatzvolumen
+      const slack = (e) => {
+        const inf = A.infoOf(ctx, e.id);
+        let s = Infinity;
+        for (const [i, f, prim] of inf.nz) {
+          const m = cfg.muskeln[ctx.mus[i]];
+          if (m.min > 0) s = Math.min(s, vol.woche[i] - f * e.saetze - m.min);
+          if (prim && m.direktMin > 0) s = Math.min(s, vol.direkt[i] - f * e.saetze - m.direktMin);
+        }
+        return s;
+      };
+      const unnoetig = free.filter((e) => e.optional && slack(e) >= 0).sort((a, b) => slack(b) - slack(a))[0];
+      if (unnoetig) { list.splice(list.indexOf(unnoetig), 1); continue; }
+      // 2. Sätze reduzieren
+      const kuerzbar = free.filter((e) => ctx.map.has(e.id) && e.saetze > satzFloor(ctx.map.get(e.id), cfg));
+      if (kuerzbar.length) {
+        kuerzbar.sort((a, b) => lossOf(a, 1) - lossOf(b, 1) || b.saetze - a.saetze);
+        kuerzbar[0].saetze -= 1;
+        continue;
+      }
+      // 3. optionale Ergänzungen entfernen (kleinster Verlust zuerst)
+      const optional = free.filter((e) => e.optional).sort((a, b) => lossOf(a, a.saetze) - lossOf(b, b.saetze));
+      if (optional.length) { list.splice(list.indexOf(optional[0]), 1); continue; }
+      // 4. Übungen, die nur Wünsche bedienen: nie Pflichtplätze (Beine, Seitheben) oder Pflichtübungen
+      const dispensable = free.filter((e) => {
+        if (e.pos === 'beine' || e.pos === 'seitheben') return false;
+        const x = { ex: ctx.map.get(e.id) || { id: e.id }, inf: A.infoOf(ctx, e.id) };
+        return !Object.values(A.ANFORDERUNGEN).some((f) => f(x, ctx));
+      }).sort((a, b) => lossOf(a, a.saetze) - lossOf(b, b.saetze));
+      if (dispensable.length) { list.splice(list.indexOf(dispensable[0]), 1); continue; }
+      break;
+    }
+    return A.sortDay(list, ctx.map, cfg);
+  }
+
+  /* ---------- Bewerten (Kurzformen) ---------- */
+  const evaluate = A.evaluate;
+  const evalPlan = (plan, env) => A.evaluateCtx(plan, env.ctx, env.prevPlan, env.history);
+  const dayOthers = (days, d) => flat(days, d);
+
+  /* ---------- Generieren ---------- */
+  /** Zufällige Auswahl mit Gewichten */
+  function weightedPick(cands, weights, rng) {
+    if (!cands.length) return null;
+    let r = rng() * weights.reduce((a, b) => a + b, 0);
+    for (let i = 0; i < cands.length; i++) { r -= weights[i]; if (r < 0) return cands[i]; }
+    return cands[cands.length - 1];
+  }
+
+  /** Ein zufälliger Startplan: je Position ein Platz pro Tag, gewichtet nach fehlendem Volumen; danach sinnvolle Zusätze */
+  function buildAttempt(env, pinnedPlan) {
+    const { ctx, active, prevIds, rng } = env;
+    const cfg = ctx.cfg, S = cfg.suche, map = ctx.map;
     const days = Object.fromEntries(DAYS.map((d) => [d, (pinnedPlan[d] || []).map((e) => ({ ...e }))]));
     const used = new Set(DAYS.flatMap((d) => days[d].map((e) => e.id)));
-    const chosen = () => DAYS.flatMap((x) => days[x]).map((e) => map.get(e.id)).filter(Boolean);
-    const offenerBedarf = () => { const c = chosen(); return BEDARF.filter((f) => !c.some(f)); };
+    const keepFor = (d) => (pinnedPlan[d] || []).map((e) => e.id);
+    const vol = volOf(flat(days), ctx);
+    const regionen = shuffled(['druck', 'zug', 'schulter'], rng);
+    const fokus = Object.fromEntries(DAYS.map((d, i) => [d, regionen[i % regionen.length]]));
+    const anf = Object.keys(A.ANFORDERUNGEN);
+    const xOf = (ex) => ({ ex, inf: A.infoOf(ctx, ex.id) });
+    const erfuellt = (k) => flat(days).some((e) => map.has(e.id) && A.ANFORDERUNGEN[k](xOf(map.get(e.id)), ctx));
 
-    const pick = (posKey) => {
+    const pick = (posKey, day, tageUebrig) => {
       let cands = active.filter((ex) => !used.has(ex.id) && fitsPos(ex, posKey));
       if (posKey === 'beine') {
-        const pflicht = cands.filter((ex) => REGEL_IDS.beinePflicht.includes(ex.id));
+        const pflicht = cands.filter((ex) => ex.wochenPflicht);
         if (pflicht.length) cands = pflicht;
       }
-      let bonus = null;
-      if (posKey === 'arme') {
-        const offen = offenerBedarf();
-        bonus = (ex) => offen.some((f) => f(ex));
-      } else if (posKey === 'finisher') {
-        const core = chosen().filter((ex) => hasGroup(ex, 'Core')).length;
-        if (core < 2) bonus = (ex) => hasGroup(ex, 'Core');
-      }
-      const ex = weightedPick(cands, prevIds, rng, bonus);
-      if (ex) used.add(ex.id);
+      // Pflicht-Anforderungen (Schrägbank, Bizeps, Trizeps) gezielt erfüllen, solange genug Plätze übrig sind
+      const offen = anf.filter((k) => !erfuellt(k)).map((k) => ({ k, sub: cands.filter((ex) => A.ANFORDERUNGEN[k](xOf(ex), ctx)) })).filter((o) => o.sub.length);
+      if (offen.length && offen.length >= tageUebrig) cands = offen[Math.floor(rng() * offen.length)].sub;
+      const weights = cands.map((ex) => {
+        const inf = A.infoOf(ctx, ex.id);
+        const g = gain(ctx, inf, ex.saetze, vol);
+        const imFokus = (posKey === 'arme' || posKey === 'finisher') && inf.prim.length > 0 && cfg.muskeln[ctx.mus[inf.prim[0]]].region === fokus[day];
+        return (prevIds.has(ex.id) ? S.kontinuitaet : 1) * Math.max(0.05, 1 + S.bedarfGewicht * g) * (imFokus ? S.fokusBonus : 1);
+      });
+      const ex = weightedPick(cands, weights, rng);
+      if (ex) { used.add(ex.id); volAdd(vol, A.infoOf(ctx, ex.id), ex.saetze); }
       return ex;
     };
 
-    // 1.–7. je Tag ein Platz pro Position (Finisher nur, wenn die Zeit reicht → fitDay)
     for (const pos of POSITIONEN) {
-      for (const d of shuffled(DAYS, rng)) {
-        if (days[d].some((e) => e.pos === pos.key)) continue;
-        const ex = pick(pos.key);
-        if (!ex) continue;
+      const order = shuffled(DAYS, rng).filter((d) => !days[d].some((e) => e.pos === pos.key));
+      order.forEach((d, k) => {
+        const ex = pick(pos.key, d, order.length - k);
+        if (!ex) return;
         const entry = { id: ex.id, pos: pos.key, saetze: ex.saetze };
         if (pos.key === 'finisher') entry.optional = 'finisher';
         days[d].push(entry);
-      }
+      });
     }
-    for (const d of DAYS) days[d] = fitDay(days[d], active);
+    for (const d of DAYS) days[d] = fitDay(days[d], map, keepFor(d), { others: dayOthers(days, d), config: cfg });
 
-    // Fehlt noch Bizeps/Trizeps/hintere Schulter/Schulterdrücken: zweite Arme-/Ergänzungsübung,
-    // bevorzugt an einem Tag, der ohnehin keinen Finisher mehr hat
-    let guard = 0;
-    while (offenerBedarf().length && guard++ < 3) {
-      if (rng() < 0.25) break;
-      const order = shuffled(DAYS, rng).sort((a, b) =>
-        (days[a].some((e) => e.pos === 'finisher') ? 1 : 0) - (days[b].some((e) => e.pos === 'finisher') ? 1 : 0) ||
-        dayMinutes(days[a], map) - dayMinutes(days[b], map));
-      const d = order.find((x) => days[x].filter((e) => e.pos === 'arme').length < 2);
-      if (!d) break;
-      const offen = offenerBedarf();
-      const cands = active.filter((ex) => !used.has(ex.id) && fitsPos(ex, 'arme') && offen.some((f) => f(ex)));
-      const ex = weightedPick(cands, prevIds, rng);
-      if (!ex) break;
-      used.add(ex.id);
-      days[d] = fitDay([...days[d], { id: ex.id, pos: 'arme', saetze: ex.saetze, optional: 'extra' }], active);
+    // Zusatzübungen nur, wenn sie die Qualität spürbar verbessern (kein unnötiges Zusatzvolumen)
+    for (let n = 0; n < S.maxZusatz; n++) {
+      const best = bestExtra(env, days, used, keepFor);
+      if (!best) break;
+      used.add(best.id);
+      days[best.day] = best.entries;
     }
     return { days };
   }
 
+  /** Beste Zusatzübung (Platz „Arme / Ergänzung“) mit ihrem Tag; null, wenn keine genug bringt */
+  function bestExtra(env, days, used, keepFor, onlyUnused) {
+    const { ctx, active, rng } = env;
+    const cfg = ctx.cfg, S = cfg.suche, map = ctx.map;
+    const vol = volOf(flat(days), ctx);
+    const base = A.volumenWert(vol, ctx);
+    const cands = active.filter((ex) => !used.has(ex.id) && fitsPos(ex, 'arme'))
+      .map((ex) => { const v = volCopy(vol); volAdd(v, A.infoOf(ctx, ex.id), ex.saetze); return { ex, d: A.volumenWert(v, ctx) - base }; })
+      .filter((x) => x.d > 0.002).sort((a, b) => b.d - a.d).slice(0, 5);
+    if (!cands.length) return null;
+    const q0 = evalPlan({ days }, env).qualitaet;
+    const found = [];
+    for (const { ex } of cands) {
+      for (const d of DAYS) {
+        if (days[d].filter((e) => e.optional === 'extra' || e.pos === 'arme').length >= 1 + S.maxZusatzProTag) continue;
+        const entries = fitDay([...days[d], { id: ex.id, pos: 'arme', saetze: ex.saetze, optional: 'extra' }], map, keepFor(d), { others: dayOthers(days, d), config: cfg });
+        if (!entries.some((e) => e.id === ex.id)) continue;
+        const g = evalPlan({ days: { ...days, [d]: entries } }, env).qualitaet - q0;
+        if (g >= S.zusatzMinGewinn) found.push({ id: ex.id, day: d, entries, g });
+      }
+    }
+    if (!found.length) return null;
+    const top = Math.max(...found.map((f) => f.g));
+    const pool = found.filter((f) => f.g >= 0.7 * top);
+    return pool[Math.floor(rng() * pool.length)];
+  }
+
+  /** Lokale Verbesserung: Ersetzen, Tauschen zwischen Tagen, Satz kürzen, Zusatz entfernen */
+  function improve(plan, env, pinnedIds) {
+    const { ctx, active } = env;
+    const cfg = ctx.cfg, map = ctx.map;
+    let cur = plan;
+    let ev = evalPlan(cur, env);
+    const isLocked = (e) => e.pinned || (pinnedIds && pinnedIds.has(e.id));
+    for (let round = 0; round < cfg.suche.verbesserungsRunden; round++) {
+      let best = null;
+      const consider = (next) => {
+        const e2 = evalPlan(next, env);
+        if (e2.score < (best ? best.ev.score : ev.score) - 1e-6) best = { plan: next, ev: e2 };
+      };
+      const refit = (p, d) => { p.days[d] = fitDay(p.days[d], map, [], { others: dayOthers(p.days, d), config: cfg }); return p; };
+      const usedAll = new Set(planIds(cur));
+      for (const d of DAYS) {
+        cur.days[d].forEach((e, i) => {
+          if (isLocked(e)) return;
+          for (const ex of active) {
+            if (usedAll.has(ex.id) || !fitsPos(ex, e.pos)) continue;
+            const next = clonePlan(cur);
+            next.days[d][i] = { ...e, id: ex.id, saetze: ex.saetze };
+            consider(refit(next, d));
+          }
+          const exE = map.get(e.id);
+          if (exE && e.saetze > satzFloor(exE, cfg)) { const next = clonePlan(cur); next.days[d][i].saetze -= 1; consider(next); }
+          if (e.optional) { const next = clonePlan(cur); next.days[d].splice(i, 1); consider(next); }
+        });
+      }
+      for (const pos of POSITIONEN) for (let a = 0; a < DAYS.length; a++) for (let b = a + 1; b < DAYS.length; b++) {
+        const da = DAYS[a], db = DAYS[b];
+        const ia = cur.days[da].findIndex((e) => e.pos === pos.key), ib = cur.days[db].findIndex((e) => e.pos === pos.key);
+        if (ia < 0 || ib < 0 || isLocked(cur.days[da][ia]) || isLocked(cur.days[db][ib])) continue;
+        const next = clonePlan(cur);
+        const x = next.days[da][ia], y = next.days[db][ib];
+        [x.id, y.id] = [y.id, x.id];
+        [x.saetze, y.saetze] = [y.saetze, x.saetze];
+        consider(refit(refit(next, da), db));
+      }
+      if (!best || !best.ev.pflichtOk) break;
+      cur = best.plan; ev = best.ev;
+    }
+    return { plan: cur, ev };
+  }
+
+  /** Meldungen zu Pflichtregeln, die mit dem aktiven Katalog nicht erfüllbar sind */
+  function machbarkeit(catalog, cfg = CONFIG) {
+    const ctx = A.getCtx(catalog, cfg);
+    const act = activeOf(ctx.map);
+    const out = [];
+    const seit = act.filter((ex) => fitsPos(ex, 'seitheben')).length;
+    if (seit < DAYS.length) out.push({ key: 'seitheben', text: `„Jeden Tag eine Seitheben-Variante“ braucht ohne Doppelung mindestens ${DAYS.length} aktive Seitheben-Übungen, aktiv sind ${seit}.` });
+    const pflichtUebungen = act.filter((ex) => ex.wochenPflicht);
+    for (const ex of pflichtUebungen) if (!POSITIONEN.some((p) => fitsPos(ex, p.key))) out.push({ key: 'beine', text: `${ex.name} ist Wochenpflicht, hat aber keinen Platz im Tag (Slot fehlt).` });
+    // Wochenpflicht-Übungen, die nur auf einen einzigen Platz passen, brauchen dort je einen der DAYS.length Plätze
+    for (const pos of POSITIONEN) {
+      const nur = pflichtUebungen.filter((ex) => fitsPos(ex, pos.key) && POSITIONEN.filter((p) => fitsPos(ex, p.key)).length === 1);
+      if (nur.length > DAYS.length) out.push({ key: 'beine', text: `${nur.length} Übungen sind Wochenpflicht (je genau 1×) und passen nur auf den Platz „${pos.label}“, der Plan hat dort aber nur ${DAYS.length} Plätze.` });
+    }
+    for (const k of Object.keys(A.ANFORDERUNGEN)) {
+      const r = A.PFLICHT.find((p) => p.key === k);
+      if (!act.some((ex) => A.ANFORDERUNGEN[k]({ ex, inf: A.infoOf(ctx, ex.id) }, ctx))) out.push({ key: k, text: `Im aktiven Katalog gibt es keine Übung für die Regel „${r.text}“.` });
+    }
+    return out;
+  }
+
   /**
    * Erzeugt einen neuen Plan. Angepinnte Übungen aus `pinnedFrom` bleiben an ihrem Tag.
-   * Bis zu maxAttempts zufällige Versuche; der erste Plan, der alle Pflicht- und Wunschregeln
-   * erfüllt, wird genommen. Sonst der beste gefundene (Pflichtregeln zuerst, dann Wunschregeln,
-   * dann Nähe zu 60 min); evaluation.pflichtFehler / wunschFehler nennen, was fehlt.
+   * Optionen: rng, maxAttempts, prevPlan, history (ältere Pläne), pinnedFrom, config.
+   * Rückgabe: { plan, evaluation, attempts, gueltig, meldungen }.
+   * Ein Plan, der Pflichtregeln verletzt, wird nie stillschweigend geliefert: gueltig ist dann false,
+   * evaluation.pflichtFehler und meldungen nennen, was nicht erfüllt werden kann.
    */
   function generate(catalog, opts = {}) {
+    const cfg = opts.config || CONFIG, S = cfg.suche;
     const rng = opts.rng || Math.random;
-    const maxAttempts = opts.maxAttempts || 500;
+    const maxAttempts = opts.maxAttempts || S.versuche;
     const map = catMapOf(catalog);
+    const ctx = A.getCtx(map, cfg);
     const active = activeOf(map);
     const prevPlan = opts.prevPlan || null;
-    const prevIds = new Set(prevPlan ? planIds(prevPlan) : []);
+    const history = opts.history || [];
+    const env = { ctx, active, rng, prevPlan, history, prevIds: new Set(prevPlan ? planIds(prevPlan) : []) };
     const pinnedPlan = {};
     for (const d of DAYS) {
       pinnedPlan[d] = ((opts.pinnedFrom && opts.pinnedFrom.days[d]) || [])
         .filter((e) => e.pinned && map.has(e.id))
         .map((e) => ({ ...e, saetze: map.get(e.id).saetze }));
     }
-    let best = null;
-    let attempts = 0;
+    const pinnedIds = new Set(DAYS.flatMap((d) => pinnedPlan[d].map((e) => e.id)));
+    const locked = Object.fromEntries(DAYS.map((d) => [d, pinnedPlan[d].map((e) => e.id)]));
+
+    const seen = new Set(), pool = [];
+    let attempts = 0, seitBester = 0, bester = Infinity;
     for (; attempts < maxAttempts; attempts++) {
-      const plan = buildAttempt(active, pinnedPlan, prevIds, rng);
-      const ev = evaluate(plan, map, prevPlan);
-      if (!best || ev.score < best.evaluation.score) best = { plan, evaluation: ev };
-      if (ev.pflichtOk && !ev.wunschFehler.length) break; // erster Plan, der alle Regeln erfüllt
+      let plan = buildAttempt(env, pinnedPlan);
+      let ev = evalPlan(plan, env);
+      if (!ev.pflichtOk) { plan = repair(plan, map, { locked, config: cfg, prevPlan, history }); ev = evalPlan(plan, env); }
+      const sig = signature(plan);
+      if (seen.has(sig)) { seitBester++; continue; }   // nahezu identische Kandidaten nicht doppelt bewerten
+      seen.add(sig);
+      pool.push({ plan, ev });
+      if (ev.score < bester - 1e-9) { bester = ev.score; seitBester = 0; } else seitBester++;
+      if (pool.filter((c) => c.ev.pflichtOk).length >= S.mindestGueltige && seitBester >= S.stagnation) break;
     }
-    best.plan.createdAt = Date.now();
-    best.attempts = Math.min(attempts + 1, maxAttempts);
-    return best;
+    pool.sort((a, b) => a.ev.score - b.ev.score);
+    for (const c of pool.slice(0, S.topK)) {
+      const imp = improve(c.plan, env, pinnedIds);
+      const sig = signature(imp.plan);
+      if (!seen.has(sig)) { seen.add(sig); pool.push({ plan: imp.plan, ev: imp.ev }); }
+    }
+    pool.sort((a, b) => a.ev.score - b.ev.score);
+    const gleich = pool.filter((c) => c.ev.pflichtOk === pool[0].ev.pflichtOk && c.ev.score - pool[0].ev.score <= S.gleichwertig);
+    const chosen = gleich[Math.floor(rng() * gleich.length)];
+    chosen.plan.createdAt = Date.now();
+    const meldungen = machbarkeit(map, cfg).map((m) => m.text);
+    if (!chosen.ev.pflichtOk) for (const f of chosen.ev.pflichtFehler) if (!meldungen.some((t) => t.includes(f.text))) meldungen.push(`Nicht erfüllt: ${f.text}`);
+    return { plan: chosen.plan, evaluation: chosen.ev, attempts: Math.min(attempts + 1, maxAttempts), kandidaten: pool.length, gueltig: chosen.ev.pflichtOk, meldungen };
   }
 
   /* ---------- Tauschen ---------- */
   /** Sätze auf Katalogwert zurücksetzen und Tag neu einpassen */
-  function refitDay(entries, map, keepIds) {
-    return fitDay(entries.map((e) => ({ ...e, saetze: map.has(e.id) ? map.get(e.id).saetze : e.saetze })), map, keepIds);
+  function refitDay(entries, map, keepIds, opts) {
+    return fitDay(entries.map((e) => ({ ...e, saetze: map.has(e.id) ? map.get(e.id).saetze : e.saetze })), map, keepIds, opts);
   }
 
   /**
    * Setzt newId an Tag/Index. Steht newId schon an anderer Stelle im Plan,
    * bekommt diese Stelle die bisherige Übung (direkter Tausch), sonst wird sie frei.
    */
-  function placeExercise(plan, day, index, newId, catalog, keepIds) {
+  function placeExercise(plan, day, index, newId, catalog, keepIds, opts = {}) {
     const map = catMapOf(catalog);
     const next = clonePlan(plan);
     const old = next.days[day][index];
@@ -313,18 +380,24 @@
       }
       changed.add(where.d);
     }
-    for (const d of changed) next.days[d] = refitDay(next.days[d].filter(Boolean), map, d === day ? [newId, ...(keepIds || [])] : keepIds);
+    for (const d of changed) {
+      const entries = next.days[d].filter(Boolean);
+      next.days[d] = refitDay(entries, map, d === day ? [newId, ...(keepIds || [])] : keepIds, { others: dayOthers(next.days, d), config: opts.config });
+    }
     return next;
   }
 
-  /** Bewertung für die Reparatur: Pflichtregeln und die Wunschregeln, die vorher erfüllt waren */
-  function ruleScore(ev, wunschVorher) {
-    return ev.pflichtFehler.length * 1000 + ev.wunschFehler.filter((r) => wunschVorher.has(r.key)).reduce((s, r) => s + r.gewicht, 0);
+  /**
+   * Ziel der Reparatur (kleiner = besser): Pflichtregeln, vorher erfüllte Wünsche und ein Qualitätsverlust
+   * über die Toleranz hinaus. So werden nur so viele andere Übungen geändert, wie nötig sind.
+   */
+  function ruleScore(ev, rep) {
+    const wunsch = ev.wunschFehler.filter((r) => rep.wunschVorher.has(r.key)).reduce((s, r) => s + r.gewicht, 0);
+    return ev.pflichtFehler.length * 1000 + wunsch + Math.max(0, rep.qualitaetVorher - ev.qualitaet - rep.toleranz);
   }
-  const devOf = (ev) => DAYS.reduce((s, d) => s + Math.abs(ev.minutes[d] - DAUER.zielMin), 0);
 
   /** Fehlende Pflichtplätze (Beine … Arme/Ergänzung) eines Tages mit der besten freien Übung füllen */
-  function fillGaps(plan, map, lockedKeys) {
+  function fillGaps(plan, map, lockedKeys, rep) {
     let cur = plan;
     for (const d of DAYS) {
       for (const pos of POSITIONEN) {
@@ -334,8 +407,8 @@
         for (const ex of activeOf(map)) {
           if (used.has(ex.id) || !fitsPos(ex, pos.key)) continue;
           const next = clonePlan(cur);
-          next.days[d] = refitDay([...next.days[d], { id: ex.id, pos: pos.key, saetze: ex.saetze }], map, lockedKeys[d]);
-          const sc = evaluate(next, map).score;
+          next.days[d] = refitDay([...next.days[d], { id: ex.id, pos: pos.key, saetze: ex.saetze }], map, lockedKeys[d], { others: dayOthers(next.days, d), config: rep.config });
+          const sc = A.evaluate(next, map, rep.prevPlan, { config: rep.config, history: rep.history }).score;
           if (!best || sc < best.sc) best = { plan: next, sc };
         }
         if (best) cur = best.plan;
@@ -347,26 +420,32 @@
   /**
    * Passt die übrigen Übungen so an, dass die Regeln wieder stimmen.
    * Gesperrt (locked) bleiben: die gerade gewählte Übung und angepinnte Übungen.
-   * Schrittweise die jeweils beste Einzeländerung (Ersetzen oder Tauschen zwischen Tagen).
+   * Schrittweise die jeweils beste Einzeländerung (Ersetzen, Tauschen zwischen Tagen, Zusatz);
+   * eine Änderung muss mindestens `tausch.minGewinn` bringen, damit nicht unnötig viel verändert wird.
    */
   function repair(plan, catalog, opts = {}) {
     const map = catMapOf(catalog);
+    const cfg = opts.config || CONFIG;
     const locked = opts.locked || {};                 // { A: ['id'], ... }
-    const wunschVorher = opts.wunschVorher || new Set(WUNSCH.map((r) => r.key));
-    const maxSteps = opts.maxSteps || 4;
+    const ctx = A.getCtx(map, cfg);
+    const rep = {
+      config: cfg, prevPlan: opts.prevPlan || null, history: opts.history,
+      wunschVorher: opts.wunschVorher || new Set(A.WUNSCH.map((r) => r.key)),
+      qualitaetVorher: opts.qualitaetVorher ?? 0, toleranz: cfg.tausch.qualitaetsToleranz,
+    };
+    const maxSteps = opts.maxSteps || cfg.tausch.maxSchritte;
     const isLocked = (d, e) => e.pinned || (locked[d] || []).includes(e.id);
     const lockedOk = (p) => DAYS.every((d) => (locked[d] || []).every((id) => p.days[d].some((x) => x.id === id)));
-    let cur = fillGaps(plan, map, locked);
-    let ev = evaluate(cur, map);
-    let score = ruleScore(ev, wunschVorher);
+    const ev = (p) => A.evaluateCtx(p, ctx, rep.prevPlan, rep.history);
+    const others = (p, d) => ({ others: dayOthers(p.days, d), config: cfg });
+    let cur = fillGaps(plan, map, locked, rep);
+    let score = ruleScore(ev(cur), rep);
     for (let step = 0; step < maxSteps && score > 0; step++) {
       let best = null;
       const consider = (next) => {
         if (!lockedOk(next)) return;
-        const e2 = evaluate(next, map);
-        const sc = ruleScore(e2, wunschVorher);
-        // nur Schritte, die eine Regel reparieren; bei Gleichstand näher an 60 min
-        if (sc < score && (!best || sc < best.sc || (sc === best.sc && devOf(e2) < best.dev))) best = { plan: next, sc, dev: devOf(e2) };
+        const sc = ruleScore(ev(next), rep);
+        if (sc < score - cfg.tausch.minGewinn + 1e-9 && (!best || sc < best.sc)) best = { plan: next, sc };
       };
       for (const d of DAYS) {
         cur.days[d].forEach((e, i) => {
@@ -374,7 +453,7 @@
           for (const ex of activeOf(map)) {
             if (ex.id === e.id || !fitsPos(ex, e.pos)) continue;
             const blocked = DAYS.some((d2) => cur.days[d2].some((x) => x.id === ex.id && isLocked(d2, x)));
-            if (!blocked) consider(placeExercise(cur, d, i, ex.id, map, locked[d]));
+            if (!blocked) consider(placeExercise(cur, d, i, ex.id, map, locked[d], { config: cfg }));
           }
         });
         // zweite Arme-/Ergänzungsübung, wenn die Zeit reicht
@@ -383,7 +462,7 @@
           for (const ex of activeOf(map)) {
             if (used.has(ex.id) || !fitsPos(ex, 'arme')) continue;
             const next = clonePlan(cur);
-            next.days[d] = refitDay([...next.days[d], { id: ex.id, pos: 'arme', saetze: ex.saetze, optional: 'extra' }], map, locked[d]);
+            next.days[d] = refitDay([...next.days[d], { id: ex.id, pos: 'arme', saetze: ex.saetze, optional: 'extra' }], map, locked[d], others(next, d));
             if (next.days[d].some((x) => x.id === ex.id)) consider(next);
           }
         }
@@ -413,27 +492,42 @@
   }
 
   /**
-   * Alle Übungen derselben Kategorie (gleicher Slot) als Tauschpartner.
-   * Für jede Option wird der Plan so angepasst, dass die Regeln wieder stimmen;
-   * `changes` nennt die dafür nötigen Änderungen an anderen Stellen.
+   * Tauschpartner für die Übung an Tag/Index: jede andere aktive Übung, die auf diesen Platz passt.
+   * Für jede Option wird der Plan so angepasst, dass die Regeln wieder stimmen und die Gesamtstruktur
+   * (Volumen, Dauer, Belastung, Qualität) neu berechnet ist; `changes` nennt die Änderungen an anderen Stellen.
+   * Sortiert: gültige zuerst, dann nach funktionaler Ähnlichkeit (Bewegung, Muskeln, Gerät, Belastung), dann wenige Änderungen.
    */
-  function swapOptions(plan, day, index, catalog) {
+  function swapOptions(plan, day, index, catalog, opts = {}) {
     const map = catMapOf(catalog);
+    const cfg = opts.config || CONFIG;
+    const ctx = A.getCtx(map, cfg);
+    const prevPlan = opts.prevPlan || null, history = opts.history;
     const entry = plan.days[day][index];
-    const before = evaluate(plan, map);
-    const wunschVorher = new Set(WUNSCH.map((r) => r.key).filter((k) => before.ok[k]));
+    const oldEx = map.get(entry.id);
+    const before = A.evaluateCtx(plan, ctx, prevPlan, history);
+    const rep = {
+      locked: null, config: cfg, prevPlan, history,
+      wunschVorher: new Set(A.WUNSCH.map((r) => r.key).filter((k) => before.ok[k])),
+      qualitaetVorher: before.qualitaet,
+    };
     const out = [];
     for (const ex of activeOf(map)) {
       if (ex.id === entry.id || !fitsPos(ex, entry.pos)) continue;
-      let next = placeExercise(plan, day, index, ex.id, map);
+      let next = placeExercise(plan, day, index, ex.id, map, null, { config: cfg });
       const locked = { [day]: [ex.id] };
-      if (ruleScore(evaluate(next, map), wunschVorher) > 0) next = repair(next, map, { locked, wunschVorher });
-      const ev = evaluate(next, map);
+      const scoreOf = (p) => ruleScore(A.evaluateCtx(p, ctx, prevPlan, history), { ...rep, toleranz: cfg.tausch.qualitaetsToleranz });
+      if (scoreOf(next) > 0) next = repair(next, map, { locked, config: cfg, prevPlan, history, wunschVorher: rep.wunschVorher, qualitaetVorher: before.qualitaet });
+      const ev = A.evaluateCtx(next, ctx, prevPlan, history);
       const changes = planChanges(plan, next, { day, from: entry.id, to: ex.id });
-      out.push({ id: ex.id, plan: next, evaluation: ev, minutes: ev.minutes[day], changes });
+      const aehnlich = oldEx ? A.aehnlichkeit(oldEx, ex, cfg) : 0;
+      out.push({
+        id: ex.id, plan: next, evaluation: ev, minutes: ev.minutes[day], changes,
+        aehnlichkeit: aehnlich, gleicheFunktion: !!(oldEx && oldEx.bewegung && oldEx.bewegung === ex.bewegung),
+        qualitaet: ev.qualitaet, qualitaetDelta: ev.qualitaet - before.qualitaet,
+      });
     }
-    // gültige zuerst, dann mit wenigen Änderungen
-    return out.sort((a, b) => (a.evaluation.pflichtOk === b.evaluation.pflichtOk ? 0 : a.evaluation.pflichtOk ? -1 : 1) || a.changes.length - b.changes.length);
+    return out.sort((a, b) => (a.evaluation.pflichtOk === b.evaluation.pflichtOk ? 0 : a.evaluation.pflichtOk ? -1 : 1)
+      || Math.round(b.aehnlichkeit * 10) - Math.round(a.aehnlichkeit * 10) || a.changes.length - b.changes.length || b.qualitaet - a.qualitaet);
   }
 
   /** Kompatibel zu Version 2: einfacher Austausch gegen eine freie Übung */
@@ -441,10 +535,12 @@
   function swapCandidates(plan, day, index, catalog) { return swapOptions(plan, day, index, catalog); }
 
   const api = {
-    DAYS, POSITIONEN, DAUER, REGEL_IDS, PFLICHT, WUNSCH,
-    makeRng, slotsOf, fitsPos, hasGroup, exerciseSeconds, dayMinutes, sortDay, fitDay,
-    evaluate, generate, applySwap, swapCandidates, swapOptions, placeExercise, repair, planChanges, clonePlan, planIds,
+    DAYS, POSITIONEN, DAUER, PFLICHT: A.PFLICHT, WUNSCH: A.WUNSCH,
+    makeRng, slotsOf, fitsPos, hasGroup,
+    exerciseSeconds: A.exerciseSeconds, dayMinutes: A.dayMinutes, sortDay: A.sortDay, fitDay,
+    evaluate, diagnose: A.diagnose, catalogProblems: A.catalogProblems, machbarkeit,
+    generate, applySwap, swapCandidates, swapOptions, placeExercise, repair, planChanges, clonePlan, planIds,
   };
-  if (typeof module !== 'undefined' && module.exports) module.exports = api;
+  if (isNode) module.exports = api;
   else root.Generator = api;
 })(typeof self !== 'undefined' ? self : this);
