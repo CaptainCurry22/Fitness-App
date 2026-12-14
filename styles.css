@@ -536,3 +536,36 @@ td.num, th.num { text-align: right; white-space: nowrap; font-variant-numeric: t
 .swap-changes { font-size: 13px; color: var(--accent); font-weight: 600; }
 .swap-warn { font-size: 13px; color: var(--text); font-weight: 600; }
 .progress-mode { margin: 4px 0 12px; grid-template-columns: 1fr 1fr; }
+
+/* ===== Version 2.2: Plan-Analyse, Tauschvorschläge ===== */
+.sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+.swap-same, .swap-diff { display: block; font-size: 13px; font-weight: 600; }
+.swap-same { color: var(--accent); }
+.swap-diff { color: var(--text-2); }
+.dg-score { margin: 4px 0 8px; font-size: 18px; color: var(--text-2); }
+.dg-score-num { font-family: var(--font-display); font-size: 44px; font-weight: 700; color: var(--accent); line-height: 1; }
+.dg-h { font-size: 22px; margin: 18px 0 6px; }
+.dg-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; font-size: 15px; line-height: 1.4; }
+.dg-rules .dg-no { font-weight: 700; }
+.dg-ok span:first-child { color: var(--accent); font-weight: 700; }
+.dg-muscles { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 10px; }
+.dg-row { padding: 8px 10px; border-radius: 10px; background: var(--surface); border: 1px solid var(--border); }
+.dg-unter, .dg-ueber { border-color: var(--text-2); border-width: 2px; }
+.dg-head { display: flex; justify-content: space-between; gap: 8px; align-items: baseline; flex-wrap: wrap; }
+.dg-name { font-weight: 700; }
+.dg-val { font-weight: 600; font-size: 15px; }
+.dg-val small { font-weight: 500; color: var(--text-2); font-size: 12px; }
+.dg-bar { position: relative; height: 12px; margin: 6px 0 4px; border-radius: 6px; background: var(--surface-2); overflow: hidden; }
+.dg-zone { position: absolute; top: 0; bottom: 0; background: var(--accent-soft); border-left: 2px solid var(--accent); border-right: 2px solid var(--accent); box-sizing: border-box; }
+.dg-fill { position: absolute; top: 3px; bottom: 3px; border-radius: 3px; }
+.dg-fill-direkt { left: 0; background: var(--accent); }
+.dg-fill-ind { background: var(--text-2); opacity: .55; }
+.dg-sub { font-size: 12px; color: var(--text-2); }
+.form-fieldset { border: 1px solid var(--border); border-radius: 12px; padding: 10px 12px 12px; margin: 0; display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+.form-fieldset legend { padding: 0 6px; font-weight: 700; font-size: 14px; color: var(--text-2); }
+.chip-box { display: flex; flex-wrap: wrap; gap: 6px; }
+.form .chip-check { flex-direction: row; display: inline-flex; font-size: 14px; font-weight: 600; }
+.chip-check input { position: absolute; opacity: 0; width: 1px; height: 1px; }
+.chip-check span { display: inline-flex; align-items: center; min-height: 40px; padding: 0 12px; border-radius: 20px; border: 1px solid var(--border); background: var(--surface); color: var(--text); }
+.chip-check input:checked + span { background: var(--accent); border-color: var(--accent); color: #fff; }
+.chip-check input:focus-visible + span { outline: 2px solid var(--accent); outline-offset: 2px; }

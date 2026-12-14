@@ -1,8 +1,8 @@
 /* Trainings-Tracker – App-Logik (Vanilla JS, kein Build-Schritt).
- * Übungskatalog: catalog.js (KATALOG) · Plan-Generator: generator.js (Generator) */
+ * Übungskatalog: catalog.js (KATALOG) · Konfiguration: config.js · Analyse: analysis.js · Plan-Generator: generator.js (Generator) */
 'use strict';
 
-const APP_VERSION = '2.1.1';
+const APP_VERSION = '2.2.0';
 const SCHEMA_VERSION = 2;
 const DAYS = Generator.DAYS;
 const DEFAULT_SETTINGS = { theme: 'system', autoTimer: true, sound: true };
@@ -13,6 +13,9 @@ const SLOTS = [
   ['arme', 'Arme'], ['ergaenzung', 'Ergänzung'], ['finisher', 'Finisher (Core, Waden, Beinstrecker)'],
 ];
 const POS_LABEL = Object.fromEntries(Generator.POSITIONEN.map((p) => [p.key, p.label]));
+const CFG = TrainingConfig.CONFIG;
+/** Optionen für den Generator: vorheriger Plan und der davor (für Kontinuität und Abwechslung über mehrere Pläne) */
+const genOpts = () => ({ prevPlan: state.plan, pinnedFrom: state.plan, history: state.planPrev ? [state.planPrev] : [] });
 
 /* ================= Hilfsfunktionen ================= */
 const $ = (sel, el = document) => el.querySelector(sel);
@@ -711,10 +714,53 @@ function closeSheet() {
   if (dlg.open) { if (dlg.close) dlg.close(); else dlg.removeAttribute('open'); }
 }
 
+/* ===== Plan-Analyse (Diagnose, Version 2.2) ===== */
+const fmt1 = (x) => fmtNum(Math.round(x * 10) / 10);
+function openDiagnosis() {
+  let dg;
+  try { dg = Analysis.diagnose(state.plan, state.catMap, state.planPrev, { history: [] }); }
+  catch (e) { toast('Analyse nicht möglich'); return; }
+  const pct = (v, max) => Math.max(0, Math.min(100, (v / max) * 100));
+  const muskeln = dg.muskeln.map((m) => {
+    const max = Math.max(m.ziel[1] * 1.25, m.gesamt * 1.05, 1);
+    const stat = m.status === 'unter' ? 'zu wenig' : m.status === 'ueber' ? 'zu viel' : 'im Richtwert';
+    return `
+      <li class="dg-row dg-${m.status}">
+        <div class="dg-head"><span class="dg-name">${esc(m.label)}</span>
+          <span class="dg-val">${fmt1(m.gesamt)} <small>(direkt ${fmt1(m.direkt)}, indirekt ${fmt1(m.indirekt)})</small></span></div>
+        <div class="dg-bar" role="img" aria-label="${esc(m.label)}: ${fmt1(m.gesamt)} Satzäquivalente, ${stat}">
+          <span class="dg-zone" style="left:${pct(m.ziel[0], max)}%;width:${pct(m.ziel[1], max) - pct(m.ziel[0], max)}%"></span>
+          <span class="dg-fill dg-fill-direkt" style="width:${pct(m.direkt, max)}%"></span>
+          <span class="dg-fill dg-fill-ind" style="left:${pct(m.direkt, max)}%;width:${pct(m.indirekt, max)}%"></span>
+        </div>
+        <div class="dg-sub">Richtwert ${m.ziel[0]}–${m.ziel[1]} · ${stat} · ${m.tage} von 3 Tagen</div>
+      </li>`;
+  }).join('');
+  const tage = DAYS.map((d) => {
+    const t = dg.tage[d];
+    return `<li><strong>Tag ${d}</strong> · ca. ${Math.round(t.minuten)} min (davon Aufwärmen ca. ${Math.round(t.aufwaermenMin)}) · ${t.uebungen} Übungen${t.schwerpunkt ? ` · ${esc(t.schwerpunkt)}` : ''}${t.reihenfolgeOk ? '' : ' · Reihenfolge manuell geändert'}</li>`;
+  }).join('');
+  const regel = (list) => list.map((r) => `<li class="${r.ok ? 'dg-ok' : 'dg-no'}"><span aria-hidden="true">${r.ok ? '✓' : '✗'}</span> ${esc(r.text)}<span class="sr-only">${r.ok ? ' erfüllt' : ' nicht erfüllt'}</span></li>`).join('');
+  openSheet(`
+    <h2 id="sheet-title">Plan-Analyse</h2>
+    <p class="dg-score"><span class="dg-score-num">${Math.round(dg.qualitaet)}</span> von 100 · ${esc(dg.urteil)}</p>
+    ${dg.staerken.length ? `<p class="muted small">${dg.staerken.map(esc).join(' ')}</p>` : ''}
+    <h3 class="dg-h">Zeit pro Tag</h3>
+    <ul class="dg-list">${tage}</ul>
+    <h3 class="dg-h">Muskeln pro Woche (Satzäquivalente)</h3>
+    <ul class="dg-muscles">${muskeln}</ul>
+    <h3 class="dg-h">Regeln und Wünsche</h3>
+    <ul class="dg-list dg-rules">${regel(dg.pflicht)}${regel(dg.wuensche)}</ul>
+    <h3 class="dg-h">Hinweise</h3>
+    ${dg.hinweise.length ? `<ul class="dg-list">${dg.hinweise.map((h) => `<li>${esc(h)}</li>`).join('')}</ul>` : '<p class="muted small">Keine Auffälligkeiten.</p>'}
+    <p class="muted small">${esc(dg.hinweisText)}</p>
+    <div class="sheet-actions"><button type="button" class="btn btn-primary" data-sheet="close">Schließen</button></div>`);
+}
+
 let preview = null;
 function startShuffle() {
   if (draftHasValues(state.draft) && !confirm('Im laufenden Training stehen bereits Eingaben.\n\nTrotzdem neu mischen? Eingaben zu Übungen, die danach nicht mehr im Plan stehen, gehen verloren.')) return;
-  preview = Generator.generate(state.catalog, { prevPlan: state.plan, pinnedFrom: state.plan });
+  preview = Generator.generate(state.catalog, genOpts());
   renderPreview();
 }
 function renderPreview() {
@@ -728,7 +774,8 @@ function renderPreview() {
   openSheet(`
     <h2 id="sheet-title">Neuer Plan – Vorschau</h2>
     <div class="pv-rules">${ok ? '<p class="ok">✓ Alle Regeln erfüllt.</p>' : ruleSummaryHTML(ev)}
-      ${ev.austauschbar ? `<p class="muted small">${ev.neu} von ${ev.austauschbar} austauschbaren Übungen sind neu.</p>` : ''}</div>
+      ${preview.meldungen && preview.meldungen.length ? `<p><strong>Hinweis:</strong> ${preview.meldungen.map(esc).join(' ')}</p>` : ''}
+      <p class="muted small">Qualität ${Math.round(ev.qualitaet)} von 100 (${esc(Analysis.urteil(ev.qualitaet))})${ev.austauschbar ? ` · ${ev.neu} von ${ev.austauschbar} austauschbaren Übungen sind neu` : ''}.</p></div>
     ${days}
     <div class="sheet-actions">
       <button type="button" class="btn btn-primary" data-sheet="apply">Übernehmen</button>
@@ -774,8 +821,9 @@ function openSwap(i) {
   const entry = state.plan.days[day][i];
   if (!entry) return;
   const ex = exInfo(entry.id);
-  const opts = Generator.swapOptions(state.plan, day, i, state.catMap);
-  const before = Generator.evaluate(state.plan, state.catMap);
+  const gopts = { prevPlan: state.planPrev, history: [] };
+  const opts = Generator.swapOptions(state.plan, day, i, state.catMap, gopts);
+  const before = Generator.evaluate(state.plan, state.catMap, state.planPrev);
   swapCtx = { day, i, opts };
   const list = opts.length
     ? `<ul class="swap-list">${opts.map((o, k) => {
@@ -784,7 +832,8 @@ function openSwap(i) {
       const verloren = o.evaluation.wunschFehler.filter((r) => before.ok[r.key]);
       return `<li><button type="button" class="swap-opt" data-cand="${k}">
           <span class="pr-name">${esc(cx.name)}${lastLabelHTML(o.id)}</span>
-          <span class="pr-meta">${esc(targetText(cx, e2.saetze))} · Tag ${day} dann ca. ${Math.round(o.minutes)} min</span>
+          <span class="pr-meta">${esc(targetText(cx, e2.saetze))} · Tag ${day} dann ca. ${Math.round(o.minutes)} min · Qualität ${Math.round(o.qualitaet)}${Math.abs(o.qualitaetDelta) >= 0.5 ? ` (${o.qualitaetDelta > 0 ? '+' : '−'}${Math.round(Math.abs(o.qualitaetDelta))})` : ''}</span>
+          ${o.gleicheFunktion ? '<span class="swap-same">Vergleichbare Übung</span>' : (cx.bewegung && CFG.bewegungen[cx.bewegung] ? `<span class="swap-diff">Andere Bewegung: ${esc(CFG.bewegungen[cx.bewegung])}</span>` : '')}
           ${o.changes.length ? `<span class="swap-changes">Passt automatisch an: ${o.changes.map((c) => esc(changeText(c))).join(' · ')}</span>` : ''}
           ${o.evaluation.pflichtFehler.length ? `<span class="swap-warn">Pflichtregel dann nicht erfüllbar: ${esc(o.evaluation.pflichtFehler.map((r) => r.text).join('; '))}</span>` : ''}
           ${verloren.length ? `<span class="swap-warn">Danach fehlt: ${esc(verloren.map((r) => r.text).join('; '))}</span>` : ''}
@@ -822,7 +871,7 @@ function onSheetClick(e) {
   const act = b.dataset.sheet;
   if (act === 'close') closeSheet();
   else if (act === 'apply') applyPreview();
-  else if (act === 'again') { preview = Generator.generate(state.catalog, { prevPlan: state.plan, pinnedFrom: state.plan }); renderPreview(); }
+  else if (act === 'again') { preview = Generator.generate(state.catalog, genOpts()); renderPreview(); }
   else if (act === 'pin' && swapCtx) { closeSheet(); togglePin(swapCtx.i); }
   else if (act === 'cat-save') saveCatalogForm();
   else if (act === 'cat-reset') resetCatalogEntry();
@@ -1181,6 +1230,9 @@ function openCatalogForm(id) {
   const ex = id ? exInfo(id) : { name: '', gruppe: 'Brust', slot: 'brust', saetze: 3, wdhMin: 8, wdhMax: 12, startgewicht: null, einheit: 'gesamt', pauseSek: STANDARD_PAUSE, typ: 'grund', hinweis: '' };
   const slots = Generator.slotsOf(ex);
   const opt = (list, val) => list.map(([v, l]) => `<option value="${esc(v)}" ${v === val ? 'selected' : ''}>${esc(l)}</option>`).join('');
+  const muskelListe = Object.entries(CFG.muskeln).map(([k, m]) => [k, m.label]);
+  const bewegungsListe = Object.entries(CFG.bewegungen).map(([k, l]) => [k, typeof l === 'string' ? l : (l.label || k)]);
+  const geraeteListe = [['langhantel', 'Langhantel'], ['kurzhantel', 'Kurzhantel'], ['maschine', 'Maschine'], ['kabel', 'Kabel'], ['koerpergewicht', 'Körpergewicht']];
   const changed = id && state.catOverrides.over[id] && KATALOG.some((e) => e.id === id);
   openSheet(`
     <h2 id="sheet-title">${id ? 'Übung bearbeiten' : 'Neue Übung'}</h2>
@@ -1209,6 +1261,19 @@ function openCatalogForm(id) {
         <label>Negativsätze immer<input name="negativSaetze" inputmode="numeric" value="${esc(ex.negativSaetze || 0)}"></label>
         <label>Gewicht Negativ (kg)<input name="negativGewicht" inputmode="decimal" value="${esc(toInput(ex.negativGewicht ?? null))}" placeholder="–"></label>
       </div>
+      <fieldset class="form-fieldset">
+        <legend>Muskeln und Belastung (für den Plan-Generator)</legend>
+        <label>Hauptmuskel<select name="primaer"><option value="">Automatisch aus der Gruppe</option>${opt(muskelListe, (ex.primaer || [])[0] || '')}</select></label>
+        <div class="chip-box" role="group" aria-label="Weitere Muskeln (Hilfsmuskeln)">
+          ${muskelListe.map(([k, l]) => `<label class="chip-check"><input type="checkbox" name="sek_${esc(k)}" ${(ex.sekundaer || []).includes(k) ? 'checked' : ''}><span>${esc(l)}</span></label>`).join('')}
+        </div>
+        <p class="muted small">Hilfsmuskeln zählen mit halbem Gewicht. Ohne Angabe wird der Muskel aus der Gruppe abgeleitet.</p>
+        <div class="form-3">
+          <label>Bewegung<select name="bewegung"><option value="">Automatisch</option>${opt(bewegungsListe, ex.bewegung || '')}</select></label>
+          <label>Gerät<select name="geraet"><option value="">Automatisch</option>${opt(geraeteListe, ex.geraet || '')}</select></label>
+          <label>Belastung<select name="belastung"><option value="">Automatisch</option>${opt([['hoch', 'Hoch'], ['mittel', 'Mittel'], ['niedrig', 'Niedrig']], ex.belastung || '')}</select></label>
+        </div>
+      </fieldset>
       <label>Hinweis<input name="hinweis" value="${esc(ex.hinweis || '')}" autocomplete="off"></label>
       <label>Tipp für Negativsätze (leer = passender Standardtipp)<input name="negativTipp" value="${esc(ex.negativTipp || '')}" placeholder="${esc((NEGATIV_TIPPS[negativArt(ex)] || {}).text || '')}" autocomplete="off"></label>
       <label class="switch-row"><span>Maschine / Seilzug (Steigerung: nächste Stufe)</span><input type="checkbox" class="switch" name="maschine" ${ex.maschine ? 'checked' : ''}></label>
@@ -1246,6 +1311,17 @@ function saveCatalogForm() {
   fields.negativSaetze = negativSaetze || undefined;
   fields.negativGewicht = negativGewicht != null ? negativGewicht : undefined;
   fields.negativTipp = v('negativTipp') || undefined;
+  const prim = v('primaer');
+  const sek = Object.keys(CFG.muskeln).filter((k) => f.elements['sek_' + k] && f.elements['sek_' + k].checked && k !== prim);
+  const orig = catEditId ? exInfo(catEditId) : null;
+  const keepPrim = orig && orig.primaer && orig.primaer[0] === prim;   // mehrere Hauptmuskeln (z. B. Schrägbank) unverändert lassen
+  const primList = prim ? (keepPrim ? orig.primaer : [prim]) : [];
+  const sekList = sek.filter((k) => !primList.includes(k));
+  fields.primaer = primList.length ? primList : undefined;
+  fields.sekundaer = primList.length && sekList.length ? sekList : undefined;
+  fields.bewegung = v('bewegung') || undefined;
+  fields.geraet = v('geraet') || undefined;
+  fields.belastung = v('belastung') || undefined;
   if (catEditId) {
     setCatalogFields(catEditId, fields);
   } else {
@@ -1508,6 +1584,7 @@ function bindEvents() {
     if (sw) openSwap(Number(sw.dataset.swap));
   });
   $('#shuffle-btn').addEventListener('click', startShuffle);
+  $('#diag-btn').addEventListener('click', openDiagnosis);
   $('#undo-btn').addEventListener('click', undoShuffle);
   $('#sheet').addEventListener('click', onSheetClick);
   $('#sheet').addEventListener('close', () => { preview = null; swapCtx = null; });
